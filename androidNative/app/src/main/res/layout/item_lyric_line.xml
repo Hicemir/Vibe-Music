@@ -1,14 +1,33 @@
 <?xml version="1.0" encoding="utf-8"?>
-<TextView xmlns:android="http://schemas.android.com/apk/res/android"
-    android:id="@+id/lyric_line_text"
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
     android:layout_width="match_parent"
     android:layout_height="wrap_content"
-    android:paddingTop="12dp"
-    android:paddingBottom="12dp"
-    android:text="Lyric text line"
-    android:textColor="@color/text_secondary"
-    android:textSize="20sp"
-    android:textStyle="normal"
+    android:orientation="vertical"
+    android:paddingTop="13dp"
+    android:paddingBottom="13dp"
+    android:paddingStart="0dp"
+    android:paddingEnd="0dp"
     android:clickable="true"
     android:focusable="true"
-    android:background="?attr/selectableItemBackground" />
+    android:background="@null">
+
+    <TextView
+        android:id="@+id/lyric_line_text"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:text="Lyric text line"
+        android:textColor="#FFFFFFFF"
+        android:textSize="24sp"
+        android:textStyle="bold"
+        android:lineSpacingMultiplier="1.15" />
+
+    <TextView
+        android:id="@+id/lyric_line_orig"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="4dp"
+        android:text=""
+        android:textColor="#B3FFFFFF"
+        android:textSize="14sp"
+        android:visibility="gone" />
+</LinearLayout>

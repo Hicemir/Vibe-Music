@@ -11,8 +11,8 @@ android {
         applicationId = "com.vibemusic.nativeapp"
         minSdk = 26
         targetSdk = 34
-        versionCode = 7
-        versionName = "0.7.0"
+        versionCode = 9
+        versionName = "0.8.1"
 
         ndk {
             abiFilters += listOf("arm64-v8a", "x86_64")
@@ -54,7 +54,13 @@ android {
             useLegacyPackaging = true
         }
         resources {
-            excludes += "/META-INF/{AL2.0,LGPL2.1}"
+            excludes += setOf(
+                "/META-INF/{AL2.0,LGPL2.1}",
+                "/META-INF/CONTRIBUTORS.md",
+                "/META-INF/LICENSE.md",
+                "/META-INF/NOTICE.md",
+                "/META-INF/DEPENDENCIES"
+            )
         }
     }
 }
@@ -65,6 +71,10 @@ dependencies {
     implementation("androidx.activity:activity-ktx:1.9.3")
     implementation("androidx.recyclerview:recyclerview:1.3.0")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.6.4")
+
+    implementation("com.atilika.kuromoji:kuromoji-ipadic:0.9.0")
+    implementation("com.belerweb:pinyin4j:2.5.1")
+    testImplementation("junit:junit:4.13.2")
 
     val media3Version = "1.5.0"
     implementation("androidx.media3:media3-exoplayer:$media3Version")

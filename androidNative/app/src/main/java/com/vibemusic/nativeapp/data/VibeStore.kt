@@ -113,6 +113,7 @@ class VibeStore(private val context: Context) : SQLiteOpenHelper(context, DATABA
         db.execSQL("CREATE TABLE IF NOT EXISTS hidden_tracks(track_id TEXT PRIMARY KEY);")
         ensureGenreSchema(db)
         ensureSyncSchema(db)
+        ensureLyricsSchema(db)
         ensureIndexes(db)
     }
 
@@ -121,6 +122,7 @@ class VibeStore(private val context: Context) : SQLiteOpenHelper(context, DATABA
         db.execSQL("CREATE TABLE IF NOT EXISTS hidden_tracks(track_id TEXT PRIMARY KEY);")
         ensureGenreSchema(db)
         ensureSyncSchema(db)
+        ensureLyricsSchema(db)
         ensureIndexes(db)
     }
 
@@ -133,6 +135,20 @@ class VibeStore(private val context: Context) : SQLiteOpenHelper(context, DATABA
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
         ensureGenreSchema(db)
         ensureSyncSchema(db)
+        ensureLyricsSchema(db)
+    }
+
+    private fun ensureLyricsSchema(db: SQLiteDatabase) {
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS lyrics_romaji_cache(
+              cache_key TEXT PRIMARY KEY,
+              lang TEXT NOT NULL,
+              lines_json TEXT NOT NULL,
+              updated_at INTEGER NOT NULL DEFAULT 0
+            );
+            """.trimIndent()
+        )
     }
 
     private fun ensureSyncSchema(db: SQLiteDatabase) {
@@ -879,6 +895,8 @@ class VibeStore(private val context: Context) : SQLiteOpenHelper(context, DATABA
             }
 
             val enableOnlineFeatures = obj.optBoolean("enableOnlineFeatures", true)
+            val autoFetchLyrics = obj.optBoolean("autoFetchLyrics", true)
+            val romanizeLyrics = obj.optBoolean("romanizeLyrics", false)
 
             val aiObj = obj.optJSONObject("ai")
             val aiSettings = if (aiObj != null) {
@@ -914,6 +932,8 @@ class VibeStore(private val context: Context) : SQLiteOpenHelper(context, DATABA
                 homeOrder = homeOrder,
                 homeHidden = homeHidden,
                 enableOnlineFeatures = enableOnlineFeatures,
+                autoFetchLyrics = autoFetchLyrics,
+                romanizeLyrics = romanizeLyrics,
                 ai = aiSettings
             )
         } catch (e: Exception) {
@@ -951,6 +971,8 @@ class VibeStore(private val context: Context) : SQLiteOpenHelper(context, DATABA
             put("homeOrder", JSONArray(settings.homeOrder))
             put("homeHidden", JSONArray(settings.homeHidden.toList()))
             put("enableOnlineFeatures", settings.enableOnlineFeatures)
+            put("autoFetchLyrics", settings.autoFetchLyrics)
+            put("romanizeLyrics", settings.romanizeLyrics)
             put("ai", aiJson)
         }
         val cv = ContentValues().apply {
@@ -958,6 +980,85 @@ class VibeStore(private val context: Context) : SQLiteOpenHelper(context, DATABA
             put("value", obj.toString())
         }
         writableDatabase.insertWithOnConflict("settings", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+    }
+
+    data class LyricsMissEntry(val status: String, val checkedAt: Long)
+
+    fun loadLyricsMissCache(): MutableMap<String, LyricsMissEntry> {
+        val out = mutableMapOf<String, LyricsMissEntry>()
+        readableDatabase.rawQuery("SELECT value FROM settings WHERE key = 'lyrics_miss_cache_v2' LIMIT 1", null).use { cursor ->
+            if (cursor.moveToNext()) {
+                val raw = cursor.getString(0)
+                if (!raw.isNullOrBlank()) {
+                    try {
+                        val obj = JSONObject(raw)
+                        val keys = obj.keys()
+                        while (keys.hasNext()) {
+                            val k = keys.next()
+                            val e = obj.optJSONObject(k)
+                            if (e != null) {
+                                out[k] = LyricsMissEntry(
+                                    status = e.optString("status", "not_found"),
+                                    checkedAt = e.optLong("checkedAt", 0L)
+                                )
+                            }
+                        }
+                    } catch (_: Exception) {}
+                }
+            }
+        }
+        return out
+    }
+
+    @Synchronized
+    fun saveLyricsMissCache(map: Map<String, LyricsMissEntry>) {
+        val obj = JSONObject()
+        for ((k, v) in map) {
+            obj.put(k, JSONObject().apply {
+                put("status", v.status)
+                put("checkedAt", v.checkedAt)
+            })
+        }
+        val cv = ContentValues().apply {
+            put("key", "lyrics_miss_cache_v2")
+            put("value", obj.toString())
+        }
+        writableDatabase.insertWithOnConflict("settings", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+    }
+
+    fun getRomajiCache(cacheKey: String): List<String>? {
+        readableDatabase.rawQuery(
+            "SELECT lines_json FROM lyrics_romaji_cache WHERE cache_key = ? LIMIT 1",
+            arrayOf(cacheKey)
+        ).use { cursor ->
+            if (cursor.moveToNext()) {
+                val raw = cursor.getString(0)
+                if (!raw.isNullOrBlank()) {
+                    return try {
+                        val arr = JSONArray(raw)
+                        val out = ArrayList<String>(arr.length())
+                        for (i in 0 until arr.length()) out.add(arr.optString(i, ""))
+                        out
+                    } catch (_: Exception) {
+                        null
+                    }
+                }
+            }
+        }
+        return null
+    }
+
+    @Synchronized
+    fun putRomajiCache(cacheKey: String, lang: String, lines: List<String>) {
+        val arr = JSONArray()
+        for (l in lines) arr.put(l)
+        val cv = ContentValues().apply {
+            put("cache_key", cacheKey)
+            put("lang", lang)
+            put("lines_json", arr.toString())
+            put("updated_at", System.currentTimeMillis() / 1000L)
+        }
+        writableDatabase.insertWithOnConflict("lyrics_romaji_cache", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
     }
 
     data class SavedQueueState(val trackIds: List<String>, val index: Int, val positionMs: Long)
@@ -1579,15 +1680,7 @@ class VibeStore(private val context: Context) : SQLiteOpenHelper(context, DATABA
     }
 
     fun sidecarLrcFile(audioPath: String): File? {
-        if (audioPath.isBlank()) return null
-        val f = File(audioPath)
-        val parent = f.parentFile ?: return null
-        val stem = f.nameWithoutExtension
-        val lower = File(parent, "$stem.lrc")
-        if (lower.exists() && lower.isFile) return lower
-        val upper = File(parent, "$stem.LRC")
-        if (upper.exists() && upper.isFile) return upper
-        return null
+        return com.vibemusic.nativeapp.scanner.LyricsHelper.sidecarLrcFile(audioPath)
     }
 
     fun trackByYtId(ytId: String): Track? {

@@ -1214,6 +1214,12 @@ func (m *SyncManager) saveIncomingLyrics(r io.Reader, sessionKey []byte, trackID
 		_ = os.Remove(part)
 		return err
 	}
+	if m.app != nil {
+		m.app.emit("lyrics:updated", trackID)
+		if m.app.lyrics != nil {
+			m.app.lyrics.publish()
+		}
+	}
 	return nil
 }
 

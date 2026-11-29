@@ -1,6 +1,7 @@
 <script lang="ts">
   import Icon from './Icon.svelte'
   import GenreSettings from './GenreSettings.svelte'
+  import LyricsSettings from './LyricsSettings.svelte'
   import { core, Go } from './store.svelte'
   import { EQ_BANDS, EQ_PRESETS } from './util'
   import type { Settings } from './types'
@@ -140,6 +141,8 @@
 
   <GenreSettings />
 
+  <LyricsSettings />
+
   <div class="set-group">
     <div style="display:flex;align-items:center;justify-content:space-between">
       <h3>Home page sections</h3>
@@ -267,6 +270,7 @@
       <b>R</b><span>Repeat mode</span>
       <b>L</b><span>Like current track</span>
       <b>Q</b><span>Queue panel</span>
+      <b>K</b><span>Fullscreen karaoke lyrics</span>
       <b>Ctrl + F</b><span>Search</span>
       <b>Media keys</b><span>Work globally via MPRIS (even with the window hidden)</span>
     </div>

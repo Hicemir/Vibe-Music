@@ -1,5 +1,7 @@
 package com.vibemusic.nativeapp.sync
 
+import com.vibemusic.nativeapp.data.CanonicalKey
+
 data class SyncPlan(
     val pullAudioFromRemote: List<SyncTrack>,
     val pullCoverFromRemote: List<String>,
@@ -48,6 +50,36 @@ object SyncMergeEngine {
             }
         }
         return out
+    }
+
+    private fun remapAndFilterPlaylistIds(
+        ids: List<String>,
+        remap: Map<String, String>,
+        surviving: Set<String>
+    ): List<String> {
+        val seen = HashSet<String>(ids.size)
+        val out = ArrayList<String>(ids.size)
+        for (rawId in ids) {
+            val id = remap[rawId] ?: rawId
+            if (surviving.contains(id) && seen.add(id)) {
+                out.add(id)
+            }
+        }
+        return out
+    }
+
+    private fun syncTracksMatchSameSong(a: SyncTrack, b: SyncTrack, knownNames: Set<String>): Boolean {
+        return CanonicalKey.songsMatch(
+            ytIdA = a.ytId,
+            titleA = a.title,
+            artistA = a.artist,
+            durA = a.duration,
+            ytIdB = b.ytId,
+            titleB = b.title,
+            artistB = b.artist,
+            durB = b.duration,
+            knownNames = knownNames
+        )
     }
 
     private fun mergeThreeWayBool(
@@ -178,8 +210,56 @@ object SyncMergeEngine {
         val deleteLocal = ArrayList<String>()
         val deleteRemote = ArrayList<String>()
 
+        // Cross-ID song deduplication for unmatched tracks (e.g. studio Music version vs Official Music Video)
+        val knownNames = HashSet<String>()
+        for (t in local.tracks) {
+            for (a in CanonicalKey.splitArtists(t.artist)) {
+                val na = CanonicalKey.normSongText(a)
+                if (na.isNotEmpty() && na != "unknown artist") knownNames.add(na)
+            }
+        }
+        for (t in remote.tracks) {
+            for (a in CanonicalKey.splitArtists(t.artist)) {
+                val na = CanonicalKey.normSongText(a)
+                if (na.isNotEmpty() && na != "unknown artist") knownNames.add(na)
+            }
+        }
+
+        val unmatchedLocalIds = ArrayList<String>()
+        val unmatchedRemoteIds = ArrayList<String>()
+        for (id in allTrackIds) {
+            val inL = localTracks.containsKey(id)
+            val inR = remoteTracks.containsKey(id)
+            val inBase = base?.tracks?.containsKey(id) == true
+            if (!inBase && inL && !inR) unmatchedLocalIds.add(id)
+            else if (!inBase && inR && !inL) unmatchedRemoteIds.add(id)
+        }
+
+        val matchedRemoteForLocal = HashMap<String, String>()
+        val matchedLocalForRemote = HashMap<String, String>()
+        for (lid in unmatchedLocalIds) {
+            val lt = localTracks[lid]!!
+            var bestRid: String? = null
+            for (rid in unmatchedRemoteIds) {
+                if (matchedLocalForRemote.containsKey(rid)) continue
+                val rt = remoteTracks[rid]!!
+                if (syncTracksMatchSameSong(lt, rt, knownNames)) {
+                    if (bestRid == null || (!CanonicalKey.isMusicVideoTitle(rt.title) && CanonicalKey.isMusicVideoTitle(remoteTracks[bestRid]!!.title))) {
+                        bestRid = rid
+                    }
+                }
+            }
+            if (bestRid != null) {
+                matchedRemoteForLocal[lid] = bestRid
+                matchedLocalForRemote[bestRid] = lid
+            }
+        }
+
         val surviving = HashSet<String>()
-        val mergedTracks = ArrayList<SyncTrack>()
+        val survivingLocal = HashSet<String>()
+        val survivingRemote = HashSet<String>()
+        val localTracksMeta = ArrayList<SyncTrack>()
+        val remoteTracksMeta = ArrayList<SyncTrack>()
         val mergedHidden = ArrayList<String>()
         val snapTracks = HashMap<String, SyncSnapshotTrack>()
 
@@ -188,12 +268,57 @@ object SyncMergeEngine {
         var updatedCnt = 0
 
         for (id in allTrackIds) {
+            if (matchedLocalForRemote.containsKey(id)) continue
+
             val lt = localTracks[id]
             val rt = remoteTracks[id]
             val bt = base?.tracks?.get(id)
             val inL = lt != null
             val inR = rt != null
             val inBase = bt != null
+
+            val pairedRid = matchedRemoteForLocal[id]
+            if (pairedRid != null && lt != null) {
+                val prt = remoteTracks[pairedRid]!!
+                survivingLocal.add(id)
+                survivingRemote.add(pairedRid)
+
+                val liked = lt.liked || prt.liked
+                val hidden = lt.hidden || localHidden.contains(id) || prt.hidden || remoteHidden.contains(pairedRid)
+                val playCount = maxOf(lt.playCount, prt.playCount)
+                val lastPlay = maxOf(lt.lastPlayed, prt.lastPlayed)
+                val (genre, genreSrc) = mergeThreeWayGenres(false, "", "", lt, prt)
+                val updAt = maxOf(lt.updatedAt, prt.updatedAt).let { if (it == 0L) now else it }
+
+                val ml = lt.copy(
+                    liked = liked,
+                    hidden = hidden,
+                    playCount = playCount,
+                    lastPlayed = lastPlay,
+                    genre = genre,
+                    genreSource = genreSrc,
+                    updatedAt = updAt
+                )
+                val mr = prt.copy(
+                    liked = liked,
+                    hidden = hidden,
+                    playCount = playCount,
+                    lastPlayed = lastPlay,
+                    genre = genre,
+                    genreSource = genreSrc,
+                    updatedAt = updAt
+                )
+                if (hidden) {
+                    mergedHidden.add(id)
+                    mergedHidden.add(pairedRid)
+                }
+                if (liked != lt.liked || playCount != lt.playCount || genre != lt.genre || hidden != lt.hidden) {
+                    updatedCnt++
+                }
+                localTracksMeta.add(ml)
+                remoteTracksMeta.add(mr)
+                continue
+            }
 
             if (syncDeletions && inBase) {
                 if (!inL && inR && !local.libraryUnmounted) {
@@ -210,6 +335,8 @@ object SyncMergeEngine {
             }
 
             surviving.add(id)
+            survivingLocal.add(id)
+            survivingRemote.add(id)
             val merged: SyncTrack
             if (lt != null && rt == null) {
                 merged = lt.copy(hidden = lt.hidden || localHidden.contains(id))
@@ -294,7 +421,8 @@ object SyncMergeEngine {
             }
 
             if (merged.hidden) mergedHidden.add(id)
-            mergedTracks.add(merged)
+            localTracksMeta.add(merged)
+            remoteTracksMeta.add(merged)
             snapTracks[id] = SyncSnapshotTrack(
                 id = id,
                 title = merged.title,
@@ -311,7 +439,7 @@ object SyncMergeEngine {
             )
         }
 
-        val filteredHist = mergedHist.filter { surviving.contains(it.trackId) }
+        val filteredHist = mergedHist.filter { survivingLocal.contains(it.trackId) || survivingRemote.contains(it.trackId) }
 
         // Playlists merge
         val localPls = HashMap<String, SyncPlaylist>()
@@ -343,7 +471,8 @@ object SyncMergeEngine {
             if (base != null) addAll(base.playlists.keys)
         }
 
-        val mergedPlaylists = ArrayList<SyncPlaylist>()
+        val localPlaylists = ArrayList<SyncPlaylist>()
+        val remotePlaylists = ArrayList<SyncPlaylist>()
         val delLocalPls = ArrayList<String>()
         val delRemotePls = ArrayList<String>()
         val snapPlaylists = HashMap<String, SyncSnapshotPlaylist>()
@@ -368,25 +497,29 @@ object SyncMergeEngine {
                 continue
             }
 
-            val mpl = if (lp != null && rp == null) {
-                lp.copy(trackIds = filterPlaylistIds(lp.trackIds, surviving))
+            val rawIds: List<String>
+            val mplBase: SyncPlaylist
+            if (lp != null && rp == null) {
+                mplBase = lp
+                rawIds = lp.trackIds
             } else if (rp != null && lp == null) {
-                rp.copy(trackIds = filterPlaylistIds(rp.trackIds, surviving))
+                mplBase = rp
+                rawIds = rp.trackIds
             } else {
                 val l = lp!!
                 val r = rp!!
                 val mName = mergeThreeWayString(inBase, bp?.name.orEmpty(), l.name, r.name, l.lastPlayed, r.lastPlayed)
                 val mCreated = minPositive(l.createdAt, r.createdAt)
                 val mLast = maxOf(l.lastPlayed, r.lastPlayed)
-                val mTrackIds = if (bp == null) {
-                    filterPlaylistIds(l.trackIds + r.trackIds, surviving)
+                rawIds = if (bp == null) {
+                    l.trackIds + r.trackIds
                 } else {
                     val lCh = l.trackIds != bp.trackIds
                     val rCh = r.trackIds != bp.trackIds
                     when {
-                        lCh && !rCh -> filterPlaylistIds(l.trackIds, surviving)
-                        rCh && !lCh -> filterPlaylistIds(r.trackIds, surviving)
-                        !lCh && !rCh -> filterPlaylistIds(l.trackIds, surviving)
+                        lCh && !rCh -> l.trackIds
+                        rCh && !lCh -> r.trackIds
+                        !lCh && !rCh -> l.trackIds
                         else -> {
                             val inBaseSet = bp.trackIds.toHashSet()
                             val inRemoteSet = r.trackIds.toHashSet()
@@ -398,19 +531,20 @@ object SyncMergeEngine {
                             for (tid in r.trackIds) {
                                 if (!inBaseSet.contains(tid)) combined.add(tid)
                             }
-                            filterPlaylistIds(combined, surviving)
+                            combined
                         }
                     }
                 }
-                SyncPlaylist(syncUuid = u, name = mName, createdAt = mCreated, lastPlayed = mLast, trackIds = mTrackIds)
+                mplBase = SyncPlaylist(syncUuid = u, name = mName, createdAt = mCreated, lastPlayed = mLast, trackIds = emptyList())
             }
 
-            mergedPlaylists.add(mpl)
+            localPlaylists.add(mplBase.copy(trackIds = remapAndFilterPlaylistIds(rawIds, matchedLocalForRemote, survivingLocal)))
+            remotePlaylists.add(mplBase.copy(trackIds = remapAndFilterPlaylistIds(rawIds, matchedRemoteForLocal, survivingRemote)))
             snapPlaylists[u] = SyncSnapshotPlaylist(
                 syncUuid = u,
-                name = mpl.name,
-                lastPlayed = mpl.lastPlayed,
-                trackIds = mpl.trackIds
+                name = mplBase.name,
+                lastPlayed = mplBase.lastPlayed,
+                trackIds = filterPlaylistIds(rawIds, surviving)
             )
         }
 
@@ -439,9 +573,9 @@ object SyncMergeEngine {
             senderDeviceId = remote.deviceId,
             senderDeviceName = remote.deviceName,
             senderPlatform = remote.platform,
-            tracksMeta = mergedTracks,
+            tracksMeta = localTracksMeta,
             deletedTrackIds = deleteLocal,
-            playlists = mergedPlaylists,
+            playlists = localPlaylists,
             deletedPlaylistUuids = delLocalPls,
             playHistory = filteredHist,
             hiddenTrackIds = mergedHidden,
@@ -455,9 +589,9 @@ object SyncMergeEngine {
             senderDeviceId = local.deviceId,
             senderDeviceName = local.deviceName,
             senderPlatform = local.platform,
-            tracksMeta = mergedTracks,
+            tracksMeta = remoteTracksMeta,
             deletedTrackIds = deleteRemote,
-            playlists = mergedPlaylists,
+            playlists = remotePlaylists,
             deletedPlaylistUuids = delRemotePls,
             playHistory = filteredHist,
             hiddenTrackIds = mergedHidden,
@@ -484,7 +618,7 @@ object SyncMergeEngine {
             summaryRemoteAdded = remoteAdded,
             summaryRemoteDeleted = deleteRemote.size,
             summaryUpdated = updatedCnt,
-            summaryPlaylists = mergedPlaylists.size
+            summaryPlaylists = localPlaylists.size
         )
     }
 }

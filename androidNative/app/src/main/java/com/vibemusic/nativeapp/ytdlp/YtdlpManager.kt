@@ -11,6 +11,7 @@ import com.vibemusic.nativeapp.data.Track
 import com.vibemusic.nativeapp.data.VibeStore
 import com.vibemusic.nativeapp.data.YtCollectionType
 import com.vibemusic.nativeapp.data.YtMusicCollection
+import com.vibemusic.nativeapp.data.YtMusicTrackItem
 import com.vibemusic.nativeapp.genre.GenreTaxonomy
 import com.vibemusic.nativeapp.scanner.LibraryScanner
 import com.yausername.aria2c.Aria2c
@@ -271,7 +272,10 @@ class YtdlpManager(
         targetPlaylistId: Long? = null,
         title: String = "",
         markAsLiked: Boolean = false,
-        albumOverride: String? = null
+        albumOverride: String? = null,
+        trackTitle: String = "",
+        artist: String = "",
+        durationSec: Double = 0.0
     ) {
         val trimmed = url.trim()
         if (trimmed.isEmpty()) return
@@ -283,10 +287,31 @@ class YtdlpManager(
             trimmed
         }
 
+        val effectiveTitle = trackTitle.ifBlank { title }
+        val knownNames = if (mode == "track" && effectiveTitle.isNotBlank()) {
+            CanonicalKey.collectKnownLibraryNames(store.getAllTracks(includeHidden = true))
+        } else {
+            emptySet()
+        }
+
         synchronized(this) {
             val existingActive = _jobs.value.firstOrNull { job ->
-                (job.status == "pending" || job.status == "downloading") &&
-                    ((ytId.isNotEmpty() && job.ytId == ytId) || job.url == finalUrl)
+                (job.status == "pending" || job.status == "downloading") && (
+                    (ytId.isNotEmpty() && job.ytId == ytId) ||
+                        job.url == finalUrl ||
+                        (mode == "track" && job.mode == "track" && effectiveTitle.isNotBlank() &&
+                            CanonicalKey.songsMatch(
+                                ytIdA = ytId,
+                                titleA = effectiveTitle,
+                                artistA = artist,
+                                durA = durationSec,
+                                ytIdB = job.ytId,
+                                titleB = job.trackTitle.ifBlank { job.title },
+                                artistB = job.artist,
+                                durB = job.durationSec,
+                                knownNames = knownNames
+                            ))
+                    )
             }
             if (existingActive != null) {
                 updateJob(existingActive.id, persist = true) { cur ->
@@ -313,7 +338,10 @@ class YtdlpManager(
                 targetPlaylistId = targetPlaylistId,
                 targetPlaylistIds = initialPlaylistIds,
                 markAsLiked = markAsLiked,
-                albumOverride = albumOverride
+                albumOverride = albumOverride,
+                trackTitle = trackTitle,
+                artist = artist,
+                durationSec = durationSec
             )
 
             val filtered = if (ytId.isNotEmpty()) {
@@ -350,6 +378,7 @@ class YtdlpManager(
             var linkedExisting = 0
             var queuedDownloads = 0
             var playlistsTouched = 0
+            val queuedTracks = mutableListOf<YtMusicTrackItem>()
             try {
                 for (col in collections) {
                     _statusMessage.value = "Reading YT Music: ${col.title}..."
@@ -378,13 +407,32 @@ class YtdlpManager(
                         continue
                     }
 
-                    val ownedByYtId = store.getAllTracks(includeHidden = true)
-                        .filter { !it.ytId.isNullOrBlank() }
-                        .associateBy { it.ytId!! }
+                    val allTracks = store.getAllTracks(includeHidden = true)
+                    val knownNames = CanonicalKey.collectKnownLibraryNames(
+                        allTracks,
+                        trackItems.mapNotNull { it.artist.takeIf(String::isNotBlank) }
+                    )
+                    // Prefer studio/music tracks before Official MV versions when both appear.
+                    val orderedItems = trackItems.sortedWith { a, b ->
+                        val aMv = CanonicalKey.isMusicVideoTitle(a.title)
+                        val bMv = CanonicalKey.isMusicVideoTitle(b.title)
+                        when {
+                            aMv == bMv -> 0
+                            !aMv -> -1
+                            else -> 1
+                        }
+                    }
 
                     val existingIdsToLink = mutableListOf<String>()
-                    for (item in trackItems) {
-                        val existing = ownedByYtId[item.ytId]
+                    for (item in orderedItems) {
+                        val existing = CanonicalKey.findExistingTrackForSong(
+                            ytId = item.ytId,
+                            title = item.title,
+                            artist = item.artist,
+                            durationSec = item.durationSec,
+                            tracks = allTracks,
+                            knownNames = knownNames
+                        )
                         if (existing != null) {
                             if (col.type == YtCollectionType.LIKED_MUSIC && !existing.liked) {
                                 store.setLiked(existing.id, true)
@@ -395,6 +443,19 @@ class YtdlpManager(
                             existingIdsToLink.add(existing.id)
                             linkedExisting++
                         } else {
+                            val alreadyQueuedInImport = queuedTracks.any { q ->
+                                CanonicalKey.songsMatch(
+                                    ytIdA = q.ytId,
+                                    titleA = q.title,
+                                    artistA = q.artist,
+                                    durA = q.durationSec,
+                                    ytIdB = item.ytId,
+                                    titleB = item.title,
+                                    artistB = item.artist,
+                                    durB = item.durationSec,
+                                    knownNames = knownNames
+                                )
+                            }
                             val displayTitle = listOf(item.artist, item.title)
                                 .filter { it.isNotBlank() }
                                 .joinToString(" - ")
@@ -405,9 +466,15 @@ class YtdlpManager(
                                 targetPlaylistId = targetPlId,
                                 title = displayTitle,
                                 markAsLiked = (col.type == YtCollectionType.LIKED_MUSIC),
-                                albumOverride = if (col.type == YtCollectionType.ALBUM) col.title else null
+                                albumOverride = if (col.type == YtCollectionType.ALBUM) col.title else null,
+                                trackTitle = item.title,
+                                artist = item.artist,
+                                durationSec = item.durationSec
                             )
-                            queuedDownloads++
+                            if (!alreadyQueuedInImport) {
+                                queuedTracks.add(item)
+                                queuedDownloads++
+                            }
                         }
                     }
 
@@ -496,8 +563,17 @@ class YtdlpManager(
         val currentJobSnapshot = _jobs.value.find { it.id == jobId } ?: initialJob
         if (currentJobSnapshot.status == "cancelled") return@withPermit
 
-        val alreadyOwnedTrack = if (currentJobSnapshot.mode == "track" && currentJobSnapshot.ytId.isNotBlank()) {
-            store.getAllTracks(includeHidden = true).firstOrNull { it.ytId == currentJobSnapshot.ytId }
+        val alreadyOwnedTrack = if (currentJobSnapshot.mode == "track") {
+            val allTracks = store.getAllTracks(includeHidden = true)
+            val knownNames = CanonicalKey.collectKnownLibraryNames(allTracks)
+            CanonicalKey.findExistingTrackForSong(
+                ytId = currentJobSnapshot.ytId,
+                title = currentJobSnapshot.trackTitle.ifBlank { currentJobSnapshot.title },
+                artist = currentJobSnapshot.artist,
+                durationSec = currentJobSnapshot.durationSec,
+                tracks = allTracks,
+                knownNames = knownNames
+            )
         } else null
         if (alreadyOwnedTrack != null) {
             if (currentJobSnapshot.markAsLiked || currentJobSnapshot.url.contains("list=LM")) {
@@ -1117,6 +1193,10 @@ class YtdlpManager(
                 if (matchedIds.isNotEmpty()) {
                     store.addToPlaylist(plId, matchedIds)
                 }
+            }
+
+            if (matchedTracks.isNotEmpty() && store.loadSettings().autoFetchLyrics) {
+                com.vibemusic.nativeapp.VibeApplication.instance.lyricsFetcher.autoFetchForTracks(matchedTracks)
             }
 
             onDownloadComplete?.invoke()

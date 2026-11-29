@@ -1329,6 +1329,9 @@ func (d *Downloader) run(ctx context.Context, j *DownloadJob) {
 	// Index the files and refresh library, then group into a playlist when requested
 	// Only the downloaded files are indexed (no full library walk), so they show up instantly.
 	d.app.ingestFiles(files)
+	if d.app.lyrics != nil && d.app.Settings().AutoFetchLyrics {
+		go d.app.lyrics.AutoFetchForFiles(append([]string(nil), files...))
+	}
 	hasTargets, markLiked := d.applyJobPostActions(j, files)
 	if j.Mode == "playlist" && !hasTargets && !markLiked {
 		if plName == "" {

@@ -574,6 +574,24 @@ func (s *Scanner) debounce(dirs []string) {
 	})
 }
 
+// HasLyricsOnDisk checks if a sidecar .lrc/.LRC file exists next to the audio file and whether it is synced.
+func HasLyricsOnDisk(path string) (exists bool, synced bool) {
+	if path == "" {
+		return false, false
+	}
+	base := strings.TrimSuffix(path, filepath.Ext(path))
+	for _, ext := range []string{".lrc", ".LRC"} {
+		if b, err := os.ReadFile(base + ext); err == nil {
+			raw := strings.TrimSpace(string(b))
+			if raw == "" {
+				continue
+			}
+			return true, lrcRe.MatchString(raw)
+		}
+	}
+	return false, false
+}
+
 // ReadLyrics returns raw lyrics text from a sidecar .lrc or embedded tag.
 func ReadLyrics(path string) string {
 	base := strings.TrimSuffix(path, filepath.Ext(path))
@@ -600,11 +618,14 @@ var lrcRe = regexp.MustCompile(`\[(\d+):(\d+(?:\.\d+)?)\]`)
 type LyricLine struct {
 	Time float64 `json:"time"`
 	Text string  `json:"text"`
+	Rom  string  `json:"rom,omitempty"`
 }
 
 type Lyrics struct {
-	Synced bool        `json:"synced"`
-	Lines  []LyricLine `json:"lines"`
+	Synced      bool        `json:"synced"`
+	Lines       []LyricLine `json:"lines"`
+	HasNonLatin bool        `json:"hasNonLatin"`
+	Script      string      `json:"script,omitempty"`
 }
 
 func ParseLyrics(raw string) Lyrics {
@@ -631,6 +652,7 @@ func ParseLyrics(raw string) Lyrics {
 					out.Lines[j], out.Lines[j-1] = out.Lines[j-1], out.Lines[j]
 				}
 			}
+			out.Script, out.HasNonLatin = detectLyricsScript(out.Lines)
 			return out
 		}
 	}
@@ -640,5 +662,6 @@ func ParseLyrics(raw string) Lyrics {
 	if len(out.Lines) == 1 && out.Lines[0].Text == "" {
 		out.Lines = nil
 	}
+	out.Script, out.HasNonLatin = detectLyricsScript(out.Lines)
 	return out
 }

@@ -4,3 +4,8 @@
 -keep class io.github.junkfood02.** { *; }
 -dontwarn io.github.junkfood02.**
 -keep class com.vibemusic.nativeapp.ui.** { *; }
+
+-keep class com.atilika.kuromoji.** { *; }
+-dontwarn com.atilika.kuromoji.**
+-keep class net.sourceforge.pinyin4j.** { *; }
+-dontwarn net.sourceforge.pinyin4j.**

@@ -935,21 +935,13 @@ class SyncManager(
     private fun saveIncomingLyrics(input: InputStream, sessionKey: ByteArray, trackId: String, expectedSize: Long) {
         val track = store.getTrackById(trackId) ?: throw IllegalStateException("Track missing for lyrics")
         if (track.resolvedPath.isBlank()) throw IllegalStateException("Track path missing for lyrics")
-        val audio = File(track.resolvedPath)
-        val dst = File(audio.parentFile, "${audio.nameWithoutExtension}.lrc")
-        val part = File(dst.parentFile, "${dst.name}.vmsync.part")
-        try {
-            FileOutputStream(part).use { fos ->
-                SyncCrypto.readEncryptedStream(input, sessionKey, fos, expectedSize)
-            }
-            if (!part.renameTo(dst)) {
-                part.copyTo(dst, overwrite = true)
-                part.delete()
-            }
-        } catch (e: Exception) {
-            part.delete()
-            throw e
+        val baos = java.io.ByteArrayOutputStream()
+        SyncCrypto.readEncryptedStream(input, sessionKey, baos, expectedSize)
+        val content = baos.toString(Charsets.UTF_8.name())
+        if (!com.vibemusic.nativeapp.scanner.LyricsHelper.writeLrcFile(track.resolvedPath, content)) {
+            throw IllegalStateException("Failed to write .lrc for ${track.resolvedPath}")
         }
+        com.vibemusic.nativeapp.VibeApplication.instance.lyricsFetcher.notifyLyricsUpdated(trackId)
     }
 
     // ---------- Outbound Sync Client Driver ----------

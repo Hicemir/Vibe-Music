@@ -63,6 +63,8 @@ import com.vibemusic.nativeapp.genre.GenreStatus
 import com.vibemusic.nativeapp.genre.GenreTaxonomy
 import com.vibemusic.nativeapp.player.BiquadEqAudioProcessor
 import com.vibemusic.nativeapp.player.PlaybackService
+import com.vibemusic.nativeapp.scanner.LyricsFetchStatus
+import com.vibemusic.nativeapp.scanner.LyricsHelper
 import com.vibemusic.nativeapp.sync.SyncPairPrompt
 import com.vibemusic.nativeapp.sync.SyncStatus
 import com.vibemusic.nativeapp.ui.BottomActionSheet
@@ -97,6 +99,7 @@ class MainActivity : AppCompatActivity() {
     private val scanner by lazy { app.scanner }
     private val ytdlpManager by lazy { app.ytdlpManager }
     private val genreDetector by lazy { app.genreDetector }
+    private val lyricsFetcher by lazy { app.lyricsFetcher }
     private val syncManager by lazy { app.syncManager }
 
     // Root views
@@ -115,6 +118,12 @@ class MainActivity : AppCompatActivity() {
     private var refreshGenreSettingsData: ((GenreStatus) -> Unit)? = null
     private var genreSummaryTextView: TextView? = null
     private var genreModeTextView: TextView? = null
+    private var lyricsSummaryTextView: TextView? = null
+    private var lyricsStatusTextView: TextView? = null
+    private var lyricsProgressBar: ProgressBar? = null
+    private var lyricsFetchBtn: TextView? = null
+    private var lyricsRetryBtn: TextView? = null
+    private var lyricsCancelBtn: TextView? = null
     private var syncSummaryTextView: TextView? = null
     private var libQuickSyncBtn: View? = null
     private var syncStatusCollectJob: Job? = null
@@ -147,6 +156,26 @@ class MainActivity : AppCompatActivity() {
     private lateinit var npLyricsRecycler: RecyclerView
     private lateinit var npLyricsEmpty: TextView
     private lateinit var lyricsAdapter: LyricsAdapter
+    private var npLyricsTitle: TextView? = null
+    private var npLyricsSubtitle: TextView? = null
+    private var npLyricsRomajiBtn: TextView? = null
+    private var npLyricsFullscreenBtn: ImageView? = null
+    private var npLyricsEmptyContainer: View? = null
+    private var npLyricsFetchBtn: TextView? = null
+    private var npLyricsResumeBtn: View? = null
+    private var npLyricsKaraokeBar: View? = null
+    private var npLyricsSeekbar: SeekBar? = null
+    private var npLyricsTimeCurrent: TextView? = null
+    private var npLyricsTimeTotal: TextView? = null
+    private var npLyricsLike: ImageView? = null
+    private var npLyricsPlayPause: ImageView? = null
+    private var isLyricsFullscreen = false
+    private var isLyricsManualPaused = false
+    private var lyricsManualPauseJob: Job? = null
+    private var lastAutoScrolledLyricIndex = -1
+    private var currentLoadedLyrics: com.vibemusic.nativeapp.data.Lyrics? = null
+    private var lyricsLoadJob: Job? = null
+    private var isLyricsTrackingSeekbar = false
     private lateinit var queueAdapter: TrackAdapter
     private lateinit var playerSheetController: PlayerSheetController
 
@@ -257,6 +286,22 @@ class MainActivity : AppCompatActivity() {
             }
         )
 
+        playerSheetController.onLyricsStateChanged = { opened ->
+            if (opened) {
+                lastAutoScrolledLyricIndex = -1
+                val activeIdx = lyricsAdapter.updateCurrentTime(playerManager.positionMs.value)
+                if (activeIdx >= 0) {
+                    npLyricsRecycler.post {
+                        scrollLyricToSecondFromTop(activeIdx, immediate = true)
+                    }
+                }
+            } else if (isLyricsFullscreen) {
+                isLyricsFullscreen = false
+                npLyricsFullscreenBtn?.setImageResource(R.drawable.ic_fullscreen)
+                lyricsAdapter.setKaraokeMode(false)
+            }
+        }
+
         // Ensure PlayerSheetController receives initial track/play state even if StateFlow emitted before init
         run {
             val initialTrack = playerManager.currentTrack.value
@@ -291,6 +336,7 @@ class MainActivity : AppCompatActivity() {
         // Refresh library in-place when background downloads or YT Music imports complete
         ytdlpManager.onDownloadComplete = {
             genreDetector.kickAuto()
+            lyricsFetcher.refreshStatus()
             runOnUiThread {
                 refreshLibraryData?.invoke()
             }
@@ -315,6 +361,21 @@ class MainActivity : AppCompatActivity() {
             genreDetector.status.collectLatest { st ->
                 updateGenreSettingsSummaryViews(st)
                 refreshGenreSettingsData?.invoke(st)
+            }
+        }
+
+        lifecycleScope.launch {
+            lyricsFetcher.status.collectLatest { st ->
+                updateLyricsSettingsViews(st)
+            }
+        }
+
+        lifecycleScope.launch {
+            lyricsFetcher.lyricsUpdated.collectLatest { updatedTrackId ->
+                val cur = playerManager.currentTrack.value
+                if (cur != null && cur.id == updatedTrackId) {
+                    reloadCurrentLyrics(cur)
+                }
             }
         }
 
@@ -372,13 +433,16 @@ class MainActivity : AppCompatActivity() {
         // Handle system back navigation (Close Sheet -> Collapse Player -> Exit Collection -> Back to Home)
         onBackPressedDispatcher.addCallback(this, object : androidx.activity.OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
-                val lyricsContainer = findViewById<View>(R.id.np_lyrics_slider_container)
-                if (lyricsContainer != null && lyricsContainer.visibility == View.VISIBLE) {
-                    closeLyricsSlider()
-                    return
-                }
-                if (::playerSheetController.isInitialized && playerSheetController.handleBackPressed()) {
-                    return
+                if (::playerSheetController.isInitialized) {
+                    val wasFullscreen = playerSheetController.isLyricsFullscreen
+                    if (playerSheetController.handleBackPressed()) {
+                        if (wasFullscreen && !playerSheetController.isLyricsFullscreen) {
+                            isLyricsFullscreen = false
+                            npLyricsFullscreenBtn?.setImageResource(R.drawable.ic_fullscreen)
+                            lyricsAdapter.setKaraokeMode(false)
+                        }
+                        return
+                    }
                 }
                 if (isHiddenSongsOpen) {
                     closeHiddenSongsScreen()
@@ -737,6 +801,19 @@ class MainActivity : AppCompatActivity() {
         npQueueRecycler = findViewById(R.id.np_queue_recycler)
         npLyricsRecycler = findViewById(R.id.np_lyrics_recycler)
         npLyricsEmpty = findViewById(R.id.np_lyrics_empty)
+        npLyricsTitle = findViewById(R.id.np_lyrics_title)
+        npLyricsSubtitle = findViewById(R.id.np_lyrics_subtitle)
+        npLyricsRomajiBtn = findViewById(R.id.np_lyrics_romaji_btn)
+        npLyricsFullscreenBtn = findViewById(R.id.np_lyrics_fullscreen_btn)
+        npLyricsEmptyContainer = findViewById(R.id.np_lyrics_empty_container)
+        npLyricsFetchBtn = findViewById(R.id.np_lyrics_fetch_btn)
+        npLyricsResumeBtn = findViewById(R.id.np_lyrics_resume_btn)
+        npLyricsKaraokeBar = findViewById(R.id.np_lyrics_karaoke_bar)
+        npLyricsSeekbar = findViewById(R.id.np_lyrics_seekbar)
+        npLyricsTimeCurrent = findViewById(R.id.np_lyrics_time_current)
+        npLyricsTimeTotal = findViewById(R.id.np_lyrics_time_total)
+        npLyricsLike = findViewById(R.id.np_lyrics_like)
+        npLyricsPlayPause = findViewById(R.id.np_lyrics_play_pause)
 
         findViewById<View>(R.id.np_collapse).setOnClickListener {
             collapseNowPlaying()
@@ -834,45 +911,6 @@ class MainActivity : AppCompatActivity() {
             }
         }
         registerReceiver(volumeReceiver, IntentFilter("android.media.VOLUME_CHANGED_ACTION"))
-
-        // Scrim click to dismiss lyrics
-        findViewById<View>(R.id.np_lyrics_scrim)?.setOnClickListener {
-            closeLyricsSlider()
-        }
-
-        var lyricsStartY = 0f
-        var lyricsDragging = false
-        findViewById<View>(R.id.np_lyrics_drag_hitbox)?.setOnTouchListener { _, event ->
-            when (event.actionMasked) {
-                MotionEvent.ACTION_DOWN -> {
-                    lyricsStartY = event.rawY
-                    lyricsDragging = true
-                    true
-                }
-                MotionEvent.ACTION_MOVE -> {
-                    if (lyricsDragging) {
-                        val dy = event.rawY - lyricsStartY
-                        if (dy > 0) {
-                            npLyricsSlider.translationY = dy
-                        }
-                    }
-                    true
-                }
-                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                    if (lyricsDragging) {
-                        lyricsDragging = false
-                        val dy = event.rawY - lyricsStartY
-                        if (dy > 140f) {
-                            closeLyricsSlider()
-                        } else {
-                            npLyricsSlider.animate().translationY(0f).setDuration(150).start()
-                        }
-                    }
-                    true
-                }
-                else -> false
-            }
-        }
 
         // Clear Queue button
         findViewById<View>(R.id.btn_queue_clear)?.setOnClickListener {
@@ -997,15 +1035,115 @@ class MainActivity : AppCompatActivity() {
 
         // Lyrics setup
         lyricsAdapter = LyricsAdapter { line ->
-            playerManager.seekTo(line.timeMs)
+            if (line.timeMs >= 0L) {
+                isLyricsManualPaused = false
+                lyricsManualPauseJob?.cancel()
+                npLyricsResumeBtn?.visibility = View.GONE
+                lastAutoScrolledLyricIndex = -1
+                playerManager.seekTo(line.timeMs)
+                val activeIdx = lyricsAdapter.updateCurrentTime(line.timeMs)
+                if (activeIdx >= 0) {
+                    scrollLyricToSecondFromTop(activeIdx, immediate = false)
+                }
+            }
         }
         npLyricsRecycler.layoutManager = LinearLayoutManager(this)
+        (npLyricsRecycler.itemAnimator as? androidx.recyclerview.widget.SimpleItemAnimator)?.supportsChangeAnimations = false
         npLyricsRecycler.adapter = lyricsAdapter
+        npLyricsRecycler.addOnScrollListener(object : RecyclerView.OnScrollListener() {
+            override fun onScrollStateChanged(recyclerView: RecyclerView, newState: Int) {
+                if (newState == RecyclerView.SCROLL_STATE_DRAGGING && currentLoadedLyrics?.isSynced == true) {
+                    isLyricsManualPaused = true
+                    npLyricsResumeBtn?.visibility = View.VISIBLE
+                    lyricsManualPauseJob?.cancel()
+                    lyricsManualPauseJob = lifecycleScope.launch {
+                        delay(3500L)
+                        isLyricsManualPaused = false
+                        npLyricsResumeBtn?.visibility = View.GONE
+                    }
+                }
+            }
+        })
+
+        npLyricsResumeBtn?.setOnClickListener {
+            isLyricsManualPaused = false
+            lyricsManualPauseJob?.cancel()
+            npLyricsResumeBtn?.visibility = View.GONE
+            lastAutoScrolledLyricIndex = -1
+            val activeIdx = lyricsAdapter.updateCurrentTime(playerManager.positionMs.value)
+            if (activeIdx >= 0) scrollLyricToSecondFromTop(activeIdx, immediate = false)
+        }
+
+        npLyricsFullscreenBtn?.setOnClickListener {
+            setLyricsFullscreen(!isLyricsFullscreen)
+        }
+
+        fun triggerFetchCurrentTrackLyrics(overwrite: Boolean) {
+            val cur = playerManager.currentTrack.value ?: return
+            npLyricsFetchBtn?.isEnabled = false
+            npLyricsFetchBtn?.text = "Fetching..."
+            Toast.makeText(this@MainActivity, "Fetching lyrics...", Toast.LENGTH_SHORT).show()
+            lifecycleScope.launch {
+                val res = lyricsFetcher.fetchTrack(cur, overwrite)
+                npLyricsFetchBtn?.isEnabled = true
+                npLyricsFetchBtn?.text = "Fetch Lyrics"
+                Toast.makeText(this@MainActivity, res.message, Toast.LENGTH_SHORT).show()
+                if (res.found && playerManager.currentTrack.value?.id == cur.id) {
+                    reloadCurrentLyrics(cur)
+                }
+            }
+        }
+
+        findViewById<View>(R.id.np_lyrics_refetch)?.setOnClickListener {
+            triggerFetchCurrentTrackLyrics(overwrite = true)
+        }
+        npLyricsFetchBtn?.setOnClickListener {
+            triggerFetchCurrentTrackLyrics(overwrite = true)
+        }
+
+        npLyricsRomajiBtn?.setOnClickListener {
+            val curSettings = store.loadSettings()
+            val nextRom = !curSettings.romanizeLyrics
+            store.saveSettings(curSettings.copy(romanizeLyrics = nextRom))
+            updateRomajiButtonAppearance(nextRom, loading = false)
+            playerManager.currentTrack.value?.let { reloadCurrentLyrics(it) }
+        }
+
+        npLyricsPlayPause?.setOnClickListener { playerManager.togglePlayPause() }
+        findViewById<View>(R.id.np_lyrics_prev)?.setOnClickListener { playerManager.playPrevious() }
+        findViewById<View>(R.id.np_lyrics_next)?.setOnClickListener { playerManager.playNext() }
+        npLyricsLike?.setOnClickListener {
+            val track = playerManager.currentTrack.value ?: return@setOnClickListener
+            val newLiked = !track.liked
+            lifecycleScope.launch(Dispatchers.IO) {
+                store.setLiked(track.id, newLiked)
+                withContext(Dispatchers.Main) {
+                    updateLikeIcon(newLiked)
+                }
+            }
+        }
+        npLyricsSeekbar?.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+            override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
+                if (fromUser) {
+                    npLyricsTimeCurrent?.text = formatMs(progress.toLong())
+                }
+            }
+            override fun onStartTrackingTouch(seekBar: SeekBar?) {
+                isLyricsTrackingSeekbar = true
+            }
+            override fun onStopTrackingTouch(seekBar: SeekBar?) {
+                isLyricsTrackingSeekbar = false
+                playerManager.seekTo(seekBar?.progress?.toLong() ?: 0L)
+            }
+        })
 
         // State flows binding
         lifecycleScope.launch {
             playerManager.currentTrack.collectLatest { track ->
                 updateQueueDisplay()
+                isLyricsManualPaused = false
+                lyricsManualPauseJob?.cancel()
+                npLyricsResumeBtn?.visibility = View.GONE
                 if (track != null) {
                     npTitle.text = track.displayTitle
                     npArtist.text = track.displayArtist
@@ -1022,15 +1160,14 @@ class MainActivity : AppCompatActivity() {
                         ContextCompat.getColor(this@MainActivity, R.color.bg_surface_elevated)
                     }
 
-                    val (bmp, palette, lyrics) = withContext(Dispatchers.IO) {
+                    val (bmp, palette) = withContext(Dispatchers.IO) {
                         val loadedBmp = CoverLoader.loadBitmap(store, track.id, 600)
                         val computedPalette = loadedBmp?.let {
                             PlayerSheetController.computeDarkPalette(it, defaultBg, defaultSurface)
                         }
-                        val loadedLyrics = com.vibemusic.nativeapp.scanner.LyricsHelper.getLyrics(track)
                         playerManager.peekNextTrack()?.let { CoverLoader.preload(store, it.id, 192) }
                         playerManager.peekPreviousTrack()?.let { CoverLoader.preload(store, it.id, 192) }
-                        Triple(loadedBmp, computedPalette, loadedLyrics)
+                        loadedBmp to computedPalette
                     }
 
                     if (::playerSheetController.isInitialized) {
@@ -1041,16 +1178,7 @@ class MainActivity : AppCompatActivity() {
                         npCover.setImageResource(R.drawable.ic_music_note)
                     }
 
-                    // Load lyrics
-                    if (lyrics.lines.isNotEmpty()) {
-                        lyricsAdapter.submitLines(lyrics.lines)
-                        npLyricsEmpty.visibility = View.GONE
-                        npLyricsRecycler.visibility = View.VISIBLE
-                    } else {
-                        lyricsAdapter.submitLines(emptyList())
-                        npLyricsEmpty.visibility = View.VISIBLE
-                        npLyricsRecycler.visibility = View.GONE
-                    }
+                    reloadCurrentLyrics(track)
                 } else {
                     npTitle.text = "Play something"
                     npArtist.text = "Tap a track or radio to begin"
@@ -1060,16 +1188,16 @@ class MainActivity : AppCompatActivity() {
                     } else {
                         npCover.setImageResource(R.drawable.ic_music_note)
                     }
-                    lyricsAdapter.submitLines(emptyList())
-                    npLyricsEmpty.visibility = View.VISIBLE
-                    npLyricsRecycler.visibility = View.GONE
+                    reloadCurrentLyrics(null)
                 }
             }
         }
 
         lifecycleScope.launch {
             playerManager.isPlaying.collectLatest { playing ->
-                npPlayPause.setImageResource(if (playing) R.drawable.ic_pause else R.drawable.ic_play)
+                val iconRes = if (playing) R.drawable.ic_pause else R.drawable.ic_play
+                npPlayPause.setImageResource(iconRes)
+                npLyricsPlayPause?.setImageResource(iconRes)
                 npQueueEqualizer?.setPlaying(playing)
             }
         }
@@ -1079,10 +1207,19 @@ class MainActivity : AppCompatActivity() {
                 if (!isUserTrackingSeekbar) {
                     npSeekbar.progress = pos.toInt()
                     npTimeCurrent.text = formatMs(pos)
-                    val activeIdx = lyricsAdapter.updateCurrentTime(pos)
-                    if (activeIdx >= 0 && ::npLyricsSlider.isInitialized && npLyricsSlider.visibility == View.VISIBLE) {
-                        npLyricsRecycler.smoothScrollToPosition(activeIdx)
-                    }
+                }
+                if (!isLyricsTrackingSeekbar) {
+                    npLyricsSeekbar?.progress = pos.toInt()
+                    npLyricsTimeCurrent?.text = formatMs(pos)
+                }
+                val activeIdx = lyricsAdapter.updateCurrentTime(pos)
+                if (activeIdx >= 0 &&
+                    activeIdx != lastAutoScrolledLyricIndex &&
+                    !isLyricsManualPaused &&
+                    ::playerSheetController.isInitialized &&
+                    playerSheetController.isLyricsOpen
+                ) {
+                    scrollLyricToSecondFromTop(activeIdx, immediate = false)
                 }
             }
         }
@@ -1091,6 +1228,8 @@ class MainActivity : AppCompatActivity() {
             playerManager.durationMs.collectLatest { dur ->
                 npSeekbar.max = dur.toInt()
                 npTimeTotal.text = formatMs(dur)
+                npLyricsSeekbar?.max = dur.toInt()
+                npLyricsTimeTotal?.text = formatMs(dur)
             }
         }
 
@@ -1178,10 +1317,6 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun collapseNowPlaying() {
-        val lyricsContainer = findViewById<View>(R.id.np_lyrics_slider_container)
-        if (lyricsContainer != null && lyricsContainer.visibility == View.VISIBLE) {
-            closeLyricsSlider(animated = false)
-        }
         if (::playerSheetController.isInitialized) {
             playerSheetController.collapseNowPlaying()
         }
@@ -1200,39 +1335,145 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun openLyricsSlider() {
-        val container = findViewById<View>(R.id.np_lyrics_slider_container) ?: npLyricsSlider
-        if (container.visibility != View.VISIBLE) {
-            container.visibility = View.VISIBLE
-            val targetHeight = (container.height.takeIf { it > 0 } ?: 2000).toFloat()
-            npLyricsSlider.translationY = targetHeight
-            npLyricsSlider.alpha = 1.0f
-            npLyricsSlider.animate()
-                .translationY(0f)
-                .setDuration(260)
-                .setInterpolator(android.view.animation.DecelerateInterpolator())
-                .start()
+        if (::playerSheetController.isInitialized) {
+            playerSheetController.openLyrics()
         }
     }
 
     private fun closeLyricsSlider(animated: Boolean = true) {
-        val container = findViewById<View>(R.id.np_lyrics_slider_container) ?: npLyricsSlider
-        if (container.visibility == View.VISIBLE) {
-            if (animated) {
-                val targetHeight = (container.height.takeIf { it > 0 } ?: 2000).toFloat()
-                npLyricsSlider.animate()
-                    .translationY(targetHeight)
-                    .alpha(0.0f)
-                    .setDuration(220)
-                    .withEndAction {
-                        container.visibility = View.GONE
-                        npLyricsSlider.translationY = 0f
-                        npLyricsSlider.alpha = 1.0f
+        if (::playerSheetController.isInitialized) {
+            playerSheetController.closeLyrics(animated = animated)
+        }
+    }
+
+    private fun updateRomajiButtonAppearance(enabled: Boolean, loading: Boolean) {
+        val btn = npLyricsRomajiBtn ?: return
+        btn.text = if (loading) "..." else "Romaji"
+        btn.setBackgroundResource(if (enabled) R.drawable.bg_pill_active else R.drawable.bg_pill)
+        btn.setTextColor(ContextCompat.getColor(this, if (enabled) R.color.black else R.color.text_primary))
+    }
+
+    private fun setLyricsFullscreen(enabled: Boolean) {
+        isLyricsFullscreen = enabled
+        if (::playerSheetController.isInitialized) {
+            playerSheetController.setLyricsFullscreen(enabled)
+        }
+        npLyricsFullscreenBtn?.setImageResource(if (enabled) R.drawable.ic_fullscreen_exit else R.drawable.ic_fullscreen)
+        lyricsAdapter.setKaraokeMode(enabled)
+    }
+
+    private fun scrollLyricToSecondFromTop(index: Int, immediate: Boolean = false) {
+        val lm = npLyricsRecycler.layoutManager as? LinearLayoutManager ?: return
+        if (index < 0 || index >= lyricsAdapter.itemCount) return
+        lastAutoScrolledLyricIndex = index
+
+        val targetOffset = if (index <= 0) {
+            0
+        } else {
+            val h = npLyricsRecycler.height
+            if (h > 0) (h * 0.14f).toInt().coerceIn(72.dpToPx(), 110.dpToPx()) else 88.dpToPx()
+        }
+
+        if (immediate) {
+            lm.scrollToPositionWithOffset(index, targetOffset)
+            return
+        }
+
+        val scroller = object : androidx.recyclerview.widget.LinearSmoothScroller(this) {
+            override fun calculateDyToMakeVisible(view: View, snapPreference: Int): Int {
+                val decoratedTop = layoutManager?.getDecoratedTop(view) ?: return 0
+                return targetOffset - decoratedTop
+            }
+
+            override fun calculateSpeedPerPixel(displayMetrics: android.util.DisplayMetrics): Float {
+                return 130f / displayMetrics.densityDpi
+            }
+
+            override fun calculateTimeForScrolling(dx: Int): Int {
+                return super.calculateTimeForScrolling(dx).coerceIn(320, 520)
+            }
+
+            override fun onTargetFound(
+                targetView: View,
+                state: RecyclerView.State,
+                action: RecyclerView.SmoothScroller.Action
+            ) {
+                val dy = calculateDyToMakeVisible(targetView, SNAP_TO_START)
+                val time = calculateTimeForDeceleration(kotlin.math.abs(dy)).coerceIn(300, 500)
+                if (time > 0) {
+                    action.update(0, -dy, time, android.view.animation.DecelerateInterpolator(1.8f))
+                }
+            }
+        }
+        scroller.targetPosition = index
+        lm.startSmoothScroll(scroller)
+    }
+
+    private fun reloadCurrentLyrics(track: Track?) {
+        lyricsLoadJob?.cancel()
+        lastAutoScrolledLyricIndex = -1
+        if (track == null) {
+            currentLoadedLyrics = null
+            npLyricsTitle?.text = "Lyrics"
+            npLyricsSubtitle?.visibility = View.GONE
+            npLyricsRomajiBtn?.visibility = View.GONE
+            lyricsAdapter.submitLyrics(emptyList(), isSynced = false, romanized = false)
+            npLyricsEmptyContainer?.visibility = View.VISIBLE
+            npLyricsEmpty.visibility = View.VISIBLE
+            npLyricsRecycler.visibility = View.GONE
+            return
+        }
+
+        npLyricsTitle?.text = "Lyrics"
+        val wantRom = store.loadSettings().romanizeLyrics
+
+        lyricsLoadJob = lifecycleScope.launch {
+            val base = withContext(Dispatchers.IO) { LyricsHelper.getLyrics(track) }
+            if (playerManager.currentTrack.value?.id != track.id) return@launch
+
+            currentLoadedLyrics = base
+            if (base.lines.isEmpty()) {
+                npLyricsSubtitle?.visibility = View.GONE
+                npLyricsRomajiBtn?.visibility = View.GONE
+                lyricsAdapter.submitLyrics(emptyList(), isSynced = false, romanized = false)
+                npLyricsEmptyContainer?.visibility = View.VISIBLE
+                npLyricsEmpty.visibility = View.VISIBLE
+                npLyricsRecycler.visibility = View.GONE
+                return@launch
+            }
+
+            val badge = if (base.isSynced) "Synced" else "Unsynced"
+            npLyricsSubtitle?.text = badge
+            npLyricsSubtitle?.visibility = View.VISIBLE
+            npLyricsRomajiBtn?.visibility = if (base.hasNonLatin) View.VISIBLE else View.GONE
+            updateRomajiButtonAppearance(wantRom, loading = wantRom && base.hasNonLatin)
+
+            lyricsAdapter.submitLyrics(base.lines, isSynced = base.isSynced, romanized = wantRom)
+            npLyricsEmptyContainer?.visibility = View.GONE
+            npLyricsEmpty.visibility = View.GONE
+            npLyricsRecycler.visibility = View.VISIBLE
+
+            if (wantRom && base.hasNonLatin) {
+                val rom = withContext(Dispatchers.IO) { LyricsHelper.getLyricsRomanized(track, store) }
+                if (playerManager.currentTrack.value?.id != track.id) return@launch
+                currentLoadedLyrics = rom
+                updateRomajiButtonAppearance(store.loadSettings().romanizeLyrics, loading = false)
+                lyricsAdapter.submitLyrics(rom.lines, isSynced = rom.isSynced, romanized = store.loadSettings().romanizeLyrics)
+                if (rom.isSynced) {
+                    val activeIdx = lyricsAdapter.updateCurrentTime(playerManager.positionMs.value)
+                    if (activeIdx >= 0 && ::playerSheetController.isInitialized && playerSheetController.isLyricsOpen) {
+                        npLyricsRecycler.post {
+                            scrollLyricToSecondFromTop(activeIdx, immediate = true)
+                        }
                     }
-                    .start()
-            } else {
-                container.visibility = View.GONE
-                npLyricsSlider.translationY = 0f
-                npLyricsSlider.alpha = 1.0f
+                }
+            } else if (base.isSynced) {
+                val activeIdx = lyricsAdapter.updateCurrentTime(playerManager.positionMs.value)
+                if (activeIdx >= 0 && ::playerSheetController.isInitialized && playerSheetController.isLyricsOpen) {
+                    npLyricsRecycler.post {
+                        scrollLyricToSecondFromTop(activeIdx, immediate = true)
+                    }
+                }
             }
         }
     }
@@ -1243,8 +1484,11 @@ class MainActivity : AppCompatActivity() {
 
     private fun updateLikeIcon(liked: Boolean) {
         val color = if (liked) ContextCompat.getColor(this, R.color.accent_green) else ContextCompat.getColor(this, R.color.text_primary)
-        npLike.setImageResource(if (liked) R.drawable.ic_heart_filled else R.drawable.ic_heart)
+        val iconRes = if (liked) R.drawable.ic_heart_filled else R.drawable.ic_heart
+        npLike.setImageResource(iconRes)
         npLike.setColorFilter(color)
+        npLyricsLike?.setImageResource(iconRes)
+        npLyricsLike?.setColorFilter(color)
         findViewById<TextView>(R.id.np_like_text)?.apply {
             text = if (liked) "Liked" else "Like"
             setTextColor(color)
@@ -3057,6 +3301,12 @@ class MainActivity : AppCompatActivity() {
         val versionText = view.findViewById<TextView>(R.id.settings_version_text)
         genreSummaryTextView = view.findViewById(R.id.settings_genre_summary_text)
         genreModeTextView = view.findViewById(R.id.settings_genre_mode_text)
+        lyricsSummaryTextView = view.findViewById(R.id.settings_lyrics_summary_text)
+        lyricsStatusTextView = view.findViewById(R.id.settings_lyrics_status_text)
+        lyricsProgressBar = view.findViewById(R.id.settings_lyrics_progress_bar)
+        lyricsFetchBtn = view.findViewById(R.id.settings_btn_fetch_lyrics)
+        lyricsRetryBtn = view.findViewById(R.id.settings_btn_retry_lyrics)
+        lyricsCancelBtn = view.findViewById(R.id.settings_btn_cancel_lyrics)
         syncSummaryTextView = view.findViewById(R.id.settings_sync_summary_text)
         updateSyncSummaryLabel()
 
@@ -3065,12 +3315,38 @@ class MainActivity : AppCompatActivity() {
         }
 
         val pkgVersion = try {
-            packageManager.getPackageInfo(packageName, 0).versionName ?: "0.7.0"
+            packageManager.getPackageInfo(packageName, 0).versionName ?: "0.8.1"
         } catch (_: Exception) {
-            "0.7.0"
+            "0.8.1"
         }
         versionText?.text = "v$pkgVersion"
         updateGenreSettingsSummaryViews(genreDetector.refreshStatus())
+        updateLyricsSettingsViews(lyricsFetcher.refreshStatus())
+
+        val switchAutoLyrics = view.findViewById<SwitchCompat>(R.id.settings_switch_auto_lyrics)
+        switchAutoLyrics?.isChecked = settings.autoFetchLyrics
+        switchAutoLyrics?.setOnCheckedChangeListener { _, isChecked ->
+            store.saveSettings(store.loadSettings().copy(autoFetchLyrics = isChecked))
+        }
+
+        val switchRomanizeLyrics = view.findViewById<SwitchCompat>(R.id.settings_switch_romanize_lyrics)
+        switchRomanizeLyrics?.isChecked = settings.romanizeLyrics
+        switchRomanizeLyrics?.setOnCheckedChangeListener { _, isChecked ->
+            store.saveSettings(store.loadSettings().copy(romanizeLyrics = isChecked))
+            playerManager.currentTrack.value?.let { reloadCurrentLyrics(it) }
+        }
+
+        lyricsFetchBtn?.setOnClickListener {
+            val err = lyricsFetcher.startBatch(retryMissed = false)
+            if (err.isNotEmpty()) Toast.makeText(this, err, Toast.LENGTH_SHORT).show()
+        }
+        lyricsRetryBtn?.setOnClickListener {
+            val err = lyricsFetcher.startBatch(retryMissed = true)
+            if (err.isNotEmpty()) Toast.makeText(this, err, Toast.LENGTH_SHORT).show()
+        }
+        lyricsCancelBtn?.setOnClickListener {
+            lyricsFetcher.cancel()
+        }
 
         fun refreshDirsList() {
             containerDirs.removeAllViews()
@@ -3682,6 +3958,37 @@ class MainActivity : AppCompatActivity() {
         overlayContainer.removeAllViews()
         overlayContainer.visibility = View.GONE
         refreshSettingsData?.invoke()
+    }
+
+    private fun updateLyricsSettingsViews(st: LyricsFetchStatus) {
+        val summary = lyricsSummaryTextView ?: return
+        summary.text = "${st.withLyrics} / ${st.libraryTotal} songs have lyrics" +
+            if (st.missedCount > 0) " • ${st.missedCount} not found" else ""
+
+        lyricsStatusTextView?.text = when {
+            st.error.isNotBlank() -> st.error
+            st.message.isNotBlank() -> st.message
+            else -> "Saved as portable .lrc files (syncs with PC)"
+        }
+
+        if (st.running) {
+            val pct = if (st.total > 0) (st.done * 100 / st.total).coerceIn(0, 100) else 0
+            lyricsProgressBar?.visibility = View.VISIBLE
+            lyricsProgressBar?.progress = pct
+            lyricsFetchBtn?.visibility = View.GONE
+            lyricsRetryBtn?.visibility = View.GONE
+            lyricsCancelBtn?.visibility = View.VISIBLE
+        } else {
+            lyricsProgressBar?.visibility = View.GONE
+            lyricsFetchBtn?.visibility = View.VISIBLE
+            lyricsCancelBtn?.visibility = View.GONE
+            if (st.missedCount > 0) {
+                lyricsRetryBtn?.visibility = View.VISIBLE
+                lyricsRetryBtn?.text = "Retry Not Found (${st.missedCount})"
+            } else {
+                lyricsRetryBtn?.visibility = View.GONE
+            }
+        }
     }
 
     private fun updateGenreSettingsSummaryViews(st: GenreStatus) {
@@ -4847,6 +5154,17 @@ class MainActivity : AppCompatActivity() {
                 if (primaryArt != null) {
                     actions += BottomActionSheet.ActionItem("Set genres for $primaryArt", R.drawable.ic_artist) {
                         showEditGenresDialog(freshTrack, forArtist = primaryArt)
+                    }
+                }
+
+                actions += BottomActionSheet.ActionItem("Fetch lyrics", R.drawable.ic_lyrics) {
+                    Toast.makeText(this@MainActivity, "Fetching lyrics for ${freshTrack.displayTitle}...", Toast.LENGTH_SHORT).show()
+                    lifecycleScope.launch {
+                        val res = lyricsFetcher.fetchTrack(freshTrack, overwrite = true)
+                        Toast.makeText(this@MainActivity, res.message, Toast.LENGTH_SHORT).show()
+                        if (res.found && playerManager.currentTrack.value?.id == freshTrack.id) {
+                            reloadCurrentLyrics(freshTrack)
+                        }
                     }
                 }
 

@@ -3,7 +3,7 @@ import { EventsOn } from '../../wailsjs/runtime/runtime'
 import { buildRadioMix, setGenreTaxonomy } from './util'
 import type {
   Track, Playlist, PlayerState, QueueEntry, Settings, DownloadJob, YtdlpStatus, YtMusicStatus, Route, MenuItem, DiscoverItem,
-  AIProviderPreset, LocalAIModel, LocalAIStatus, GenreStatus,
+  AIProviderPreset, LocalAIModel, LocalAIStatus, GenreStatus, LyricsStatus,
   SyncPeer, TrustedSyncPeer, SyncPairPrompt, SyncStatus, SyncSelfInfo, SyncStateResponse,
 } from './types'
 
@@ -71,9 +71,16 @@ class Core {
     addedTracks: 0, updatedTracks: 0, deletedTracks: 0, syncedPlaylists: 0, error: '', message: '',
   })
   loaded = $state(false)
-  version = $state('0.7.0')
+  version = $state('0.8.1')
   windowMaximised = $state(true)
   coverExpanded = $state(false)
+  lyricsStatus = $state.raw<LyricsStatus>({
+    running: false, done: 0, total: 0, found: 0, syncedFound: 0, plainFound: 0,
+    notFound: 0, withLyrics: 0, missedCount: 0, libraryTotal: 0, message: '', error: '',
+  })
+  lyricsRevision = $state(0)
+  lyricsLastUpdatedId = $state('')
+  lyricsFullscreen = $state(false)
 
   route = $state.raw<Route>({ name: 'home', scrollTop: 0 })
   hist = $state.raw<Route[]>([{ name: 'home', scrollTop: 0 }])
@@ -558,6 +565,11 @@ class Core {
     EventsOn('player:queue', (q: { items: QueueEntry[] | null; index: number }) => (this.queue = q.items ?? []))
     EventsOn('library:scan', (s: { scanning: boolean; done: number; total: number }) => (this.scan = s))
     EventsOn('genres:status', (s: GenreStatus) => (this.genreStatus = s))
+    EventsOn('lyrics:status', (s: LyricsStatus) => (this.lyricsStatus = s))
+    EventsOn('lyrics:updated', (id: string) => {
+      this.lyricsLastUpdatedId = id
+      this.lyricsRevision++
+    })
     EventsOn('ai:local:status', (s: LocalAIStatus) => (this.localAI = s))
     EventsOn('library:move', (s: typeof this.moveStatus) => (this.moveStatus = s))
     EventsOn('settings:changed', (s: Settings) => {
@@ -645,7 +657,7 @@ class Core {
       } catch {}
     })()
 
-    const [, , settings, playerState, q, downloads, ytdlp, ytm, ver] = await Promise.all([
+    const [, , settings, playerState, q, downloads, ytdlp, ytm, ver, lyricsSt] = await Promise.all([
       this.loadTracks(),
       this.loadPlaylists(),
       Go.GetSettings() as unknown as Promise<Settings>,
@@ -655,6 +667,7 @@ class Core {
       Go.GetYtdlpStatus() as unknown as Promise<YtdlpStatus>,
       Go.GetYtMusicStatus() as unknown as Promise<YtMusicStatus>,
       Go.GetVersion().catch(() => ''),
+      Go.GetLyricsStatus().catch(() => null),
       genreInit,
     ])
     this.settings = settings
@@ -664,6 +677,7 @@ class Core {
     this.ytdlp = ytdlp
     this.ytm = ytm
     if (ver) this.version = ver
+    if (lyricsSt) this.lyricsStatus = lyricsSt as unknown as LyricsStatus
     this.loaded = true
   }
 }

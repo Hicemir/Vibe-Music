@@ -222,6 +222,44 @@ func countHistoryPerTrack(events []SyncPlayEvent) map[string]int {
 	return m
 }
 
+func syncTracksMatchSameSong(a, b SyncTrack, knownNames map[string]bool) bool {
+	if strings.TrimSpace(a.Title) == "" || strings.TrimSpace(b.Title) == "" {
+		return false
+	}
+	item := YtMusicTrackItem{
+		YtID:        a.YtID,
+		Title:       a.Title,
+		Artist:      a.Artist,
+		DurationSec: a.Duration,
+	}
+	tr := Track{
+		ID:       b.ID,
+		YtID:     b.YtID,
+		Title:    b.Title,
+		Artist:   b.Artist,
+		Duration: b.Duration,
+	}
+	return itemMatchesTrack(item, tr, knownNames)
+}
+
+func remapAndFilterPlaylistIDs(ids []string, remap map[string]string, surviving map[string]bool) []string {
+	if len(ids) == 0 {
+		return nil
+	}
+	seen := make(map[string]bool, len(ids))
+	out := make([]string, 0, len(ids))
+	for _, id := range ids {
+		if mapped, ok := remap[id]; ok {
+			id = mapped
+		}
+		if surviving[id] && !seen[id] {
+			seen[id] = true
+			out = append(out, id)
+		}
+	}
+	return out
+}
+
 func ComputeSyncPlan(local, remote SyncManifest, base *SyncSnapshot, syncDeletions bool) SyncPlan {
 	now := time.Now().Unix()
 	plan := SyncPlan{
@@ -295,17 +333,121 @@ func ComputeSyncPlan(local, remote SyncManifest, base *SyncSnapshot, syncDeletio
 	}
 	sort.Strings(sortedIDs)
 
+	// Cross-ID song deduplication for unmatched tracks (e.g. studio Music version vs Official Music Video)
+	knownNames := map[string]bool{}
+	for _, t := range local.Tracks {
+		for _, a := range splitArtistsGo(t.Artist) {
+			if na := normSongText(a); na != "" && na != "unknown artist" {
+				knownNames[na] = true
+			}
+		}
+	}
+	for _, t := range remote.Tracks {
+		for _, a := range splitArtistsGo(t.Artist) {
+			if na := normSongText(a); na != "" && na != "unknown artist" {
+				knownNames[na] = true
+			}
+		}
+	}
+
+	var unmatchedLocalIDs, unmatchedRemoteIDs []string
+	for _, id := range sortedIDs {
+		_, inL := localTracks[id]
+		_, inR := remoteTracks[id]
+		inBase := base != nil && base.Tracks[id].ID != ""
+		if !inBase && inL && !inR {
+			unmatchedLocalIDs = append(unmatchedLocalIDs, id)
+		} else if !inBase && inR && !inL {
+			unmatchedRemoteIDs = append(unmatchedRemoteIDs, id)
+		}
+	}
+
+	matchedRemoteForLocal := map[string]string{}
+	matchedLocalForRemote := map[string]string{}
+	for _, lid := range unmatchedLocalIDs {
+		lt := localTracks[lid]
+		bestRID := ""
+		for _, rid := range unmatchedRemoteIDs {
+			if matchedLocalForRemote[rid] != "" {
+				continue
+			}
+			rt := remoteTracks[rid]
+			if syncTracksMatchSameSong(lt, rt, knownNames) {
+				if bestRID == "" || (!isMusicVideoTitle(rt.Title) && isMusicVideoTitle(remoteTracks[bestRID].Title)) {
+					bestRID = rid
+				}
+			}
+		}
+		if bestRID != "" {
+			matchedRemoteForLocal[lid] = bestRID
+			matchedLocalForRemote[bestRID] = lid
+		}
+	}
+
 	surviving := map[string]bool{}
-	var mergedTracks []SyncTrack
+	survivingLocal := map[string]bool{}
+	survivingRemote := map[string]bool{}
+	var localTracksMeta []SyncTrack
+	var remoteTracksMeta []SyncTrack
 	var mergedHidden []string
 
 	for _, id := range sortedIDs {
+		if matchedLocalForRemote[id] != "" {
+			continue
+		}
 		lt, inL := localTracks[id]
 		rt, inR := remoteTracks[id]
 		var bt SyncSnapshotTrack
 		inBase := false
 		if base != nil {
 			bt, inBase = base.Tracks[id]
+		}
+
+		if rid := matchedRemoteForLocal[id]; rid != "" {
+			rt = remoteTracks[rid]
+			survivingLocal[id] = true
+			survivingRemote[rid] = true
+
+			liked := lt.Liked || rt.Liked
+			hidden := lt.Hidden || localHidden[id] || rt.Hidden || remoteHidden[rid]
+			playCount := lt.PlayCount
+			if rt.PlayCount > playCount {
+				playCount = rt.PlayCount
+			}
+			lastPlay := max64(lt.LastPlayed, rt.LastPlayed)
+			genre, genreSrc := mergeThreeWayGenres(false, "", "", lt, rt)
+			upd := max64(lt.UpdatedAt, rt.UpdatedAt)
+			if upd == 0 {
+				upd = now
+			}
+
+			ml := lt
+			ml.Liked = liked
+			ml.Hidden = hidden
+			ml.PlayCount = playCount
+			ml.LastPlayed = lastPlay
+			ml.Genre = genre
+			ml.GenreSource = genreSrc
+			ml.UpdatedAt = upd
+
+			mr := rt
+			mr.Liked = liked
+			mr.Hidden = hidden
+			mr.PlayCount = playCount
+			mr.LastPlayed = lastPlay
+			mr.Genre = genre
+			mr.GenreSource = genreSrc
+			mr.UpdatedAt = upd
+
+			if hidden {
+				mergedHidden = append(mergedHidden, id, rid)
+			}
+			if liked != lt.Liked || playCount != lt.PlayCount || genre != lt.Genre || hidden != lt.Hidden {
+				plan.SummaryUpdated++
+			}
+			localTracksMeta = append(localTracksMeta, ml)
+			remoteTracksMeta = append(remoteTracksMeta, mr)
+			continue
 		}
 
 		if syncDeletions && inBase {
@@ -329,6 +471,8 @@ func ComputeSyncPlan(local, remote SyncManifest, base *SyncSnapshot, syncDeletio
 		}
 
 		surviving[id] = true
+		survivingLocal[id] = true
+		survivingRemote[id] = true
 
 		var merged SyncTrack
 		if inL && !inR {
@@ -419,7 +563,8 @@ func ComputeSyncPlan(local, remote SyncManifest, base *SyncSnapshot, syncDeletio
 		if merged.Hidden {
 			mergedHidden = append(mergedHidden, id)
 		}
-		mergedTracks = append(mergedTracks, merged)
+		localTracksMeta = append(localTracksMeta, merged)
+		remoteTracksMeta = append(remoteTracksMeta, merged)
 		plan.MergedSnapshot.Tracks[id] = SyncSnapshotTrack{
 			ID:          id,
 			Title:       merged.Title,
@@ -439,7 +584,7 @@ func ComputeSyncPlan(local, remote SyncManifest, base *SyncSnapshot, syncDeletio
 	// Filter merged history to surviving tracks
 	filteredHist := make([]SyncPlayEvent, 0, len(mergedHist))
 	for _, ev := range mergedHist {
-		if surviving[ev.TrackID] {
+		if survivingLocal[ev.TrackID] || survivingRemote[ev.TrackID] {
 			filteredHist = append(filteredHist, ev)
 		}
 	}
@@ -497,7 +642,8 @@ func ComputeSyncPlan(local, remote SyncManifest, base *SyncSnapshot, syncDeletio
 	}
 	sort.Strings(sortedPlUUIDs)
 
-	var mergedPlaylists []SyncPlaylist
+	var localPlaylists []SyncPlaylist
+	var remotePlaylists []SyncPlaylist
 	var delLocalPls []string
 	var delRemotePls []string
 
@@ -525,30 +671,30 @@ func ComputeSyncPlan(local, remote SyncManifest, base *SyncSnapshot, syncDeletio
 			continue
 		}
 
+		var rawIDs []string
 		var mpl SyncPlaylist
 		mpl.SyncUUID = u
 		if inL && !inR {
 			mpl = lp
-			mpl.TrackIDs = filterPlaylistIDs(lp.TrackIDs, surviving)
+			rawIDs = lp.TrackIDs
 		} else if inR && !inL {
 			mpl = rp
-			mpl.TrackIDs = filterPlaylistIDs(rp.TrackIDs, surviving)
+			rawIDs = rp.TrackIDs
 		} else {
 			mpl.CreatedAt = minPositive64(lp.CreatedAt, rp.CreatedAt)
 			mpl.LastPlayed = max64(lp.LastPlayed, rp.LastPlayed)
 			mpl.Name = mergeThreeWayString(inBase, bp.Name, lp.Name, rp.Name, lp.LastPlayed, rp.LastPlayed)
 			if !inBase {
-				combined := append(append([]string{}, lp.TrackIDs...), rp.TrackIDs...)
-				mpl.TrackIDs = filterPlaylistIDs(combined, surviving)
+				rawIDs = append(append([]string{}, lp.TrackIDs...), rp.TrackIDs...)
 			} else {
 				lCh := !sliceEqual(lp.TrackIDs, bp.TrackIDs)
 				rCh := !sliceEqual(rp.TrackIDs, bp.TrackIDs)
 				if lCh && !rCh {
-					mpl.TrackIDs = filterPlaylistIDs(lp.TrackIDs, surviving)
+					rawIDs = lp.TrackIDs
 				} else if rCh && !lCh {
-					mpl.TrackIDs = filterPlaylistIDs(rp.TrackIDs, surviving)
+					rawIDs = rp.TrackIDs
 				} else if !lCh && !rCh {
-					mpl.TrackIDs = filterPlaylistIDs(lp.TrackIDs, surviving)
+					rawIDs = lp.TrackIDs
 				} else {
 					// Both modified: preserve local order, drop tracks removed by remote, append tracks added by remote
 					inBaseSet := map[string]bool{}
@@ -559,28 +705,32 @@ func ComputeSyncPlan(local, remote SyncManifest, base *SyncSnapshot, syncDeletio
 					for _, tid := range rp.TrackIDs {
 						inRemoteSet[tid] = true
 					}
-					var combined []string
 					for _, tid := range lp.TrackIDs {
 						if inBaseSet[tid] && !inRemoteSet[tid] {
 							continue // removed by remote
 						}
-						combined = append(combined, tid)
+						rawIDs = append(rawIDs, tid)
 					}
 					for _, tid := range rp.TrackIDs {
 						if !inBaseSet[tid] {
-							combined = append(combined, tid)
+							rawIDs = append(rawIDs, tid)
 						}
 					}
-					mpl.TrackIDs = filterPlaylistIDs(combined, surviving)
 				}
 			}
 		}
-		mergedPlaylists = append(mergedPlaylists, mpl)
+
+		mplLocal := mpl
+		mplLocal.TrackIDs = remapAndFilterPlaylistIDs(rawIDs, matchedLocalForRemote, survivingLocal)
+		mplRemote := mpl
+		mplRemote.TrackIDs = remapAndFilterPlaylistIDs(rawIDs, matchedRemoteForLocal, survivingRemote)
+		localPlaylists = append(localPlaylists, mplLocal)
+		remotePlaylists = append(remotePlaylists, mplRemote)
 		plan.MergedSnapshot.Playlists[u] = SyncSnapshotPlaylist{
 			SyncUUID:   u,
 			Name:       mpl.Name,
 			LastPlayed: mpl.LastPlayed,
-			TrackIDs:   mpl.TrackIDs,
+			TrackIDs:   filterPlaylistIDs(rawIDs, surviving),
 		}
 	}
 
@@ -618,15 +768,15 @@ func ComputeSyncPlan(local, remote SyncManifest, base *SyncSnapshot, syncDeletio
 
 	plan.SummaryLocalDeleted = len(plan.DeleteOnLocal)
 	plan.SummaryRemoteDeleted = len(plan.DeleteOnRemote)
-	plan.SummaryPlaylists = len(mergedPlaylists)
+	plan.SummaryPlaylists = len(localPlaylists)
 
 	plan.LocalCommit = SyncCommitPayload{
 		SenderDeviceID:       remote.DeviceID,
 		SenderDeviceName:     remote.DeviceName,
 		SenderPlatform:       remote.Platform,
-		TracksMeta:           mergedTracks,
+		TracksMeta:           localTracksMeta,
 		DeletedTrackIDs:      plan.DeleteOnLocal,
-		Playlists:            mergedPlaylists,
+		Playlists:            localPlaylists,
 		DeletedPlaylistUUIDs: delLocalPls,
 		PlayHistory:          filteredHist,
 		HiddenTrackIDs:       mergedHidden,
@@ -640,9 +790,9 @@ func ComputeSyncPlan(local, remote SyncManifest, base *SyncSnapshot, syncDeletio
 		SenderDeviceID:       local.DeviceID,
 		SenderDeviceName:     local.DeviceName,
 		SenderPlatform:       local.Platform,
-		TracksMeta:           mergedTracks,
+		TracksMeta:           remoteTracksMeta,
 		DeletedTrackIDs:      plan.DeleteOnRemote,
-		Playlists:            mergedPlaylists,
+		Playlists:            remotePlaylists,
 		DeletedPlaylistUUIDs: delRemotePls,
 		PlayHistory:          filteredHist,
 		HiddenTrackIDs:       mergedHidden,

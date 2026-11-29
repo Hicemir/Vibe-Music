@@ -93,6 +93,8 @@ data class AppSettings(
     // Online Discovery is off by default
     val homeHidden: Set<String> = setOf("discover"),
     val enableOnlineFeatures: Boolean = true,
+    val autoFetchLyrics: Boolean = true,
+    val romanizeLyrics: Boolean = false,
     val ai: AiGenreSettings = AiGenreSettings()
 )
 
@@ -108,14 +110,17 @@ data class DiscoverItem(
 
 data class LyricLine(
     val timeMs: Long,
-    val text: String
+    val text: String,
+    val rom: String = ""
 )
 
 data class Lyrics(
     val trackId: String,
     val isSynced: Boolean,
     val lines: List<LyricLine>,
-    val raw: String = ""
+    val raw: String = "",
+    val hasNonLatin: Boolean = false,
+    val script: String = ""
 )
 
 data class DownloadJob(
@@ -136,6 +141,9 @@ data class DownloadJob(
     val targetPlaylistIds: List<Long> = emptyList(),
     val markAsLiked: Boolean = false,
     val albumOverride: String? = null,
+    val trackTitle: String = "",
+    val artist: String = "",
+    val durationSec: Double = 0.0,
     val createdAt: Long = System.currentTimeMillis()
 )
 

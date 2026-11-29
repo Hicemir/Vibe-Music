@@ -29,6 +29,7 @@ type App struct {
 	tray    *Tray
 	localAI *LocalAIManager
 	genres  *GenreDetector
+	lyrics  *LyricsManager
 	syncMgr *SyncManager
 
 	setMu sync.RWMutex
@@ -124,6 +125,7 @@ func (a *App) startup(ctx context.Context) {
 	a.scanner = NewScanner(st, a.emit)
 	a.localAI = NewLocalAIManager(a.emit)
 	a.genres = NewGenreDetector(a)
+	a.lyrics = NewLyricsManager(a)
 	a.scanner.onChanged = func() { a.reloadTracks() }
 	a.scanner.onDone = a.genres.Kick
 	a.ytdlp = NewYtdlp(a.emit)
@@ -188,6 +190,9 @@ func (a *App) shutdown(ctx context.Context) {
 	if a.genres != nil {
 		a.genres.Cancel()
 	}
+	if a.lyrics != nil {
+		a.lyrics.Cancel()
+	}
 	if a.localAI != nil {
 		a.localAI.Shutdown()
 	}
@@ -229,7 +234,7 @@ func (a *App) CloseWindow() {
 }
 
 func (a *App) GetVersion() string {
-	return "0.7.0"
+	return "0.8.1"
 }
 
 func (a *App) OpenInBrowser(url string) {
@@ -348,6 +353,48 @@ func (a *App) GetLyrics(id string) Lyrics {
 		return Lyrics{}
 	}
 	return ParseLyrics(ReadLyrics(t.Path))
+}
+
+func (a *App) GetLyricsRomanized(id string) Lyrics {
+	t, ok := a.lookup(id)
+	if !ok {
+		return Lyrics{}
+	}
+	l := ParseLyrics(ReadLyrics(t.Path))
+	if !l.HasNonLatin || len(l.Lines) == 0 {
+		return l
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	l.Lines = RomanizeLines(ctx, a.store, l.Lines, l.Script)
+	return l
+}
+
+func (a *App) GetLyricsStatus() LyricsStatus {
+	if a.lyrics == nil {
+		return LyricsStatus{}
+	}
+	return a.lyrics.Status()
+}
+
+func (a *App) StartLyricsFetch(retryMissed bool) string {
+	if a.lyrics == nil {
+		return "Lyrics manager not ready"
+	}
+	return a.lyrics.StartBatch(retryMissed)
+}
+
+func (a *App) CancelLyricsFetch() {
+	if a.lyrics != nil {
+		a.lyrics.Cancel()
+	}
+}
+
+func (a *App) FetchTrackLyrics(id string, overwrite bool) TrackLyricsResult {
+	if a.lyrics == nil {
+		return TrackLyricsResult{Message: "Lyrics manager not ready"}
+	}
+	return a.lyrics.FetchTrack(id, overwrite)
 }
 
 // ---------- playlists ----------

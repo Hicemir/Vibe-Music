@@ -46,6 +46,15 @@ export function trackMenu(t: Track, opts: { onRemove?: () => void; playlistId?: 
         }),
     })
   }
+  items.push({
+    label: 'Fetch lyrics',
+    icon: 'lyrics',
+    action: async () => {
+      core.toast(`Fetching lyrics for “${t.title}”…`)
+      const res = await Go.FetchTrackLyrics(t.id, true)
+      core.toast(res?.message || (res?.found ? 'Lyrics saved' : 'No lyrics found'))
+    },
+  })
   items.push({ label: 'Show in file manager', icon: 'folder', action: () => Go.ShowInFolder(t.id) })
   items.push({
     label: 'Move file to trash',

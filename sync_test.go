@@ -410,3 +410,64 @@ func TestEndToEndHTTPSyncAndDeletion(t *testing.T) {
 		t.Fatal("expected invalid device key auth-init to be rejected")
 	}
 }
+
+func TestSyncCrossVersionMusicVsOfficialMVDedup(t *testing.T) {
+	local := SyncManifest{
+		DeviceID: "pc",
+		Tracks: []SyncTrack{
+			{
+				ID:        "yt:studio11111",
+				YtID:      "studio11111",
+				Title:     "Blinding Lights",
+				Artist:    "The Weeknd",
+				Duration:  200,
+				PlayCount: 2,
+				Liked:     true,
+			},
+		},
+		Playlists: []SyncPlaylist{
+			{
+				SyncUUID: "pl-1",
+				Name:     "Night Drive",
+				TrackIDs: []string{"yt:studio11111"},
+			},
+		},
+	}
+	remote := SyncManifest{
+		DeviceID: "android",
+		Tracks: []SyncTrack{
+			{
+				ID:        "yt:mvvideo2222",
+				YtID:      "mvvideo2222",
+				Title:     "Blinding Lights (Official Music Video)",
+				Artist:    "The Weeknd",
+				Duration:  222,
+				PlayCount: 5,
+			},
+		},
+		Playlists: []SyncPlaylist{
+			{
+				SyncUUID: "pl-1",
+				Name:     "Night Drive",
+				TrackIDs: []string{"yt:mvvideo2222"},
+			},
+		},
+	}
+
+	plan := ComputeSyncPlan(local, remote, nil, true)
+	if len(plan.PushAudioToRemote) != 0 || len(plan.PullAudioFromRemote) != 0 {
+		t.Fatalf("expected 0 audio transfers for equivalent Studio vs MV tracks, got push=%d pull=%d",
+			len(plan.PushAudioToRemote), len(plan.PullAudioFromRemote))
+	}
+	if len(plan.LocalCommit.Playlists) != 1 || len(plan.LocalCommit.Playlists[0].TrackIDs) != 1 ||
+		plan.LocalCommit.Playlists[0].TrackIDs[0] != "yt:studio11111" {
+		t.Fatalf("expected local playlist remapped to studio11111 without duplicate, got %+v", plan.LocalCommit.Playlists)
+	}
+	if len(plan.RemoteCommit.Playlists) != 1 || len(plan.RemoteCommit.Playlists[0].TrackIDs) != 1 ||
+		plan.RemoteCommit.Playlists[0].TrackIDs[0] != "yt:mvvideo2222" {
+		t.Fatalf("expected remote playlist remapped to mvvideo2222 without duplicate, got %+v", plan.RemoteCommit.Playlists)
+	}
+	if !plan.RemoteCommit.TracksMeta[0].Liked || plan.RemoteCommit.TracksMeta[0].PlayCount != 5 {
+		t.Fatalf("expected merged like & playCount on remote commit, got %+v", plan.RemoteCommit.TracksMeta[0])
+	}
+}

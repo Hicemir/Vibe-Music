@@ -16,6 +16,8 @@ export function CancelGenreDetection():Promise<void>;
 
 export function CancelLocalAIDownload():Promise<void>;
 
+export function CancelLyricsFetch():Promise<void>;
+
 export function CancelSync():Promise<void>;
 
 export function ClearDownloads():Promise<void>;
@@ -46,6 +48,8 @@ export function DownloadLocalAI(arg1:string,arg2:boolean):Promise<string>;
 
 export function ExportPlaylist(arg1:number,arg2:string):Promise<string>;
 
+export function FetchTrackLyrics(arg1:string,arg2:boolean):Promise<main.TrackLyricsResult>;
+
 export function FetchYtMusicLibrary():Promise<main.YtMusicLibraryResponse>;
 
 export function GetAIProviders():Promise<Array<main.AIProviderPreset>>;
@@ -67,6 +71,10 @@ export function GetLocalAIModels():Promise<Array<main.LocalAIModel>>;
 export function GetLocalAIStatus():Promise<main.LocalAIStatus>;
 
 export function GetLyrics(arg1:string):Promise<main.Lyrics>;
+
+export function GetLyricsRomanized(arg1:string):Promise<main.Lyrics>;
+
+export function GetLyricsStatus():Promise<main.LyricsStatus>;
 
 export function GetMoveStatus():Promise<main.MoveStatus>;
 
@@ -189,6 +197,8 @@ export function ShowWindow():Promise<void>;
 export function StartDownload(arg1:string,arg2:string):Promise<string>;
 
 export function StartDownloadToPlaylist(arg1:string,arg2:number):Promise<string>;
+
+export function StartLyricsFetch(arg1:boolean):Promise<string>;
 
 export function StartPeerSync(arg1:string,arg2:boolean):Promise<string>;
 

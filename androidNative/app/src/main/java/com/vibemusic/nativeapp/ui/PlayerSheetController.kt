@@ -93,7 +93,12 @@ class PlayerSheetController(
     private val npQueueDragHitbox: View = nowPlayingContainer.findViewById(R.id.np_queue_drag_hitbox)
     private val npQueueNowPlayingContainer: View = nowPlayingContainer.findViewById(R.id.np_queue_now_playing_container)
     private val npQueueRecycler: RecyclerView = nowPlayingContainer.findViewById(R.id.np_queue_recycler)
-    private val npLyricsSliderContainer: View = nowPlayingContainer.findViewById(R.id.np_lyrics_slider_container)
+
+    private val npLyricsSlider: LinearLayout = nowPlayingContainer.findViewById(R.id.np_lyrics_slider)
+    private val npLyricsDragHitbox: View = nowPlayingContainer.findViewById(R.id.np_lyrics_drag_hitbox)
+    private val npLyricsDragPill: View = nowPlayingContainer.findViewById(R.id.np_lyrics_drag_pill)
+    private val npLyricsRecycler: RecyclerView = nowPlayingContainer.findViewById(R.id.np_lyrics_recycler)
+    private val npLyricsKaraokeBar: View = nowPlayingContainer.findViewById(R.id.np_lyrics_karaoke_bar)
 
     private val touchSlop = ViewConfiguration.get(context).scaledTouchSlop.toFloat()
 
@@ -102,6 +107,11 @@ class PlayerSheetController(
         private set
     var queueProgress: Float = 0f
         private set
+    var lyricsProgress: Float = 0f
+        private set
+    var isLyricsFullscreen: Boolean = false
+        private set
+    var onLyricsStateChanged: ((Boolean) -> Unit)? = null
 
     val isExpanded: Boolean
         get() = expandProgress > 0.01f
@@ -109,13 +119,18 @@ class PlayerSheetController(
     val isQueueOpen: Boolean
         get() = queueProgress > 0.01f
 
+    val isLyricsOpen: Boolean
+        get() = lyricsProgress > 0.01f
+
     private var expandAnimator: ValueAnimator? = null
     private var queueAnimator: ValueAnimator? = null
+    private var lyricsAnimator: ValueAnimator? = null
     private var colorAnimator: ValueAnimator? = null
     private var miniSwipeAnimator: ValueAnimator? = null
 
     private var isDraggingExpand = false
     private var isDraggingQueue = false
+    private var isDraggingLyrics = false
 
     // Measured geometry
     private var rootW = 0
@@ -152,6 +167,7 @@ class PlayerSheetController(
     internal val defaultSurfaceColor = ContextCompat.getColor(context, R.color.bg_surface_elevated)
     private var currentBgColor = defaultBgColor
     private var currentSurfaceColor = defaultSurfaceColor
+    private var lyricsBgColors: IntArray = intArrayOf(defaultSurfaceColor, defaultSurfaceColor, defaultBgColor)
 
     init {
         setupCoverOutline()
@@ -264,6 +280,7 @@ class PlayerSheetController(
         setupNowPlayingTouch()
         setupBottomPeekTouch()
         setupQueueDragTouch()
+        setupLyricsDragTouch()
         setupCompactHeaderActions()
     }
 
@@ -497,7 +514,7 @@ class PlayerSheetController(
         var lastCoverTapY = 0f
 
         val touchListener = View.OnTouchListener { _, event ->
-            if (npLyricsSliderContainer.visibility == View.VISIBLE) {
+            if (lyricsProgress > 0.01f) {
                 return@OnTouchListener false
             }
             if (queueProgress > 0.01f) {
@@ -570,7 +587,7 @@ class PlayerSheetController(
                                 abs(event.rawY - startY) < touchSlop &&
                                 expandProgress > 0.9f &&
                                 queueProgress < 0.05f &&
-                                npLyricsSliderContainer.visibility != View.VISIBLE
+                                lyricsProgress < 0.05f
                             ) {
                                 val inCoverX = event.x >= fullCoverLeft && event.x <= (fullCoverLeft + fullCoverSize)
                                 val inCoverY = event.y >= fullCoverTop && event.y <= (fullCoverTop + fullCoverSize)
@@ -788,9 +805,146 @@ class PlayerSheetController(
         }
     }
 
+    private fun setupLyricsDragTouch() {
+        var startY = 0f
+        var startSheetTop = 0f
+        var dragging = false
+        var tracker: VelocityTracker? = null
+
+        val activeTop = { if (isLyricsFullscreen) 0f else stage2SheetTop }
+
+        npLyricsDragHitbox.setOnTouchListener { _, event ->
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    lyricsAnimator?.cancel()
+                    startY = event.rawY
+                    startSheetTop = lerp(rootH.toFloat(), activeTop(), lyricsProgress)
+                    dragging = false
+                    tracker?.recycle()
+                    tracker = VelocityTracker.obtain().apply { addMovement(event) }
+                    true
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    tracker?.addMovement(event)
+                    val dy = event.rawY - startY
+                    if (!dragging && abs(dy) > touchSlop) {
+                        dragging = true
+                        isDraggingLyrics = true
+                    }
+                    if (dragging) {
+                        val top = (startSheetTop + dy).coerceIn(activeTop(), rootH.toFloat())
+                        val denom = (rootH.toFloat() - activeTop()).coerceAtLeast(1f)
+                        lyricsProgress = ((rootH.toFloat() - top) / denom).coerceIn(0f, 1f)
+                        applyLayoutTransforms()
+                    }
+                    true
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    tracker?.addMovement(event)
+                    tracker?.computeCurrentVelocity(1000)
+                    val vy = tracker?.yVelocity ?: 0f
+                    tracker?.recycle()
+                    tracker = null
+
+                    if (dragging) {
+                        dragging = false
+                        isDraggingLyrics = false
+                        snapLyricsFromDrag(velocityY = vy)
+                    }
+                    true
+                }
+                else -> false
+            }
+        }
+
+        // Pull down at top of scrolled lyrics list -> smoothly scrub & dismiss lyrics sheet.
+        var rvStartY = 0f
+        var rvStartX = 0f
+        var rvStartSheetTop = 0f
+        var rvDraggingSheet = false
+        var rvIgnoreSynthetic = false
+        var rvTracker: VelocityTracker? = null
+
+        npLyricsRecycler.setOnTouchListener { _, event ->
+            if (rvIgnoreSynthetic) return@setOnTouchListener false
+
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    rvStartY = event.rawY
+                    rvStartX = event.rawX
+                    rvStartSheetTop = lerp(rootH.toFloat(), activeTop(), lyricsProgress)
+                    rvDraggingSheet = false
+                    rvTracker?.recycle()
+                    rvTracker = VelocityTracker.obtain().apply { addMovement(event) }
+                    false
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    rvTracker?.addMovement(event)
+                    val dy = event.rawY - rvStartY
+                    val dx = abs(event.rawX - rvStartX)
+
+                    if (!rvDraggingSheet && dy > touchSlop && dy > dx && !npLyricsRecycler.canScrollVertically(-1)) {
+                        rvDraggingSheet = true
+                        isDraggingLyrics = true
+                        lyricsAnimator?.cancel()
+                        rvStartY = event.rawY
+                        rvStartSheetTop = lerp(rootH.toFloat(), activeTop(), lyricsProgress)
+
+                        val now = SystemClock.uptimeMillis()
+                        val cancelEv = MotionEvent.obtain(now, now, MotionEvent.ACTION_CANCEL, event.x, event.y, 0)
+                        rvIgnoreSynthetic = true
+                        npLyricsRecycler.onTouchEvent(cancelEv)
+                        rvIgnoreSynthetic = false
+                        cancelEv.recycle()
+                    }
+
+                    if (rvDraggingSheet) {
+                        val dragDy = event.rawY - rvStartY
+                        val newTop = (rvStartSheetTop + dragDy).coerceIn(activeTop(), rootH.toFloat())
+                        val denom = (rootH.toFloat() - activeTop()).coerceAtLeast(1f)
+                        lyricsProgress = ((rootH.toFloat() - newTop) / denom).coerceIn(0f, 1f)
+                        applyLayoutTransforms()
+                        true
+                    } else {
+                        false
+                    }
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    rvTracker?.addMovement(event)
+                    rvTracker?.computeCurrentVelocity(1000)
+                    val vy = rvTracker?.yVelocity ?: 0f
+                    rvTracker?.recycle()
+                    rvTracker = null
+
+                    if (rvDraggingSheet) {
+                        rvDraggingSheet = false
+                        isDraggingLyrics = false
+                        snapLyricsFromDrag(velocityY = vy)
+                        true
+                    } else {
+                        false
+                    }
+                }
+                else -> false
+            }
+        }
+    }
+
+    private fun snapLyricsFromDrag(velocityY: Float) {
+        if (velocityY > 650f || (velocityY >= -200f && lyricsProgress < 0.62f)) {
+            closeLyrics(animated = true)
+        } else {
+            openLyrics()
+        }
+    }
+
     private fun setupCompactHeaderActions() {
         npQueueCompactHeader.setOnClickListener {
-            animateQueueTo(0f)
+            if (isLyricsOpen) {
+                closeLyrics(animated = true)
+            } else {
+                animateQueueTo(0f)
+            }
         }
         npCompactPlayPause.setOnClickListener {
             miniPlayPause.performClick()
@@ -827,20 +981,29 @@ class PlayerSheetController(
     fun collapseNowPlaying() {
         isDraggingExpand = false
         isDraggingQueue = false
+        isDraggingLyrics = false
         if (queueProgress > 0f) {
             queueAnimator?.cancel()
             queueProgress = 0f
+        }
+        if (lyricsProgress > 0f) {
+            lyricsAnimator?.cancel()
+            lyricsProgress = 0f
+            setLyricsFullscreen(false, applyImmediately = false)
+            onLyricsStateChanged?.invoke(false)
         }
         animateExpandTo(0f)
     }
 
     fun openQueueStage1() {
         if (expandProgress < 1f) expandNowPlaying()
+        if (lyricsProgress > 0f) closeLyrics(animated = false)
         animateQueueTo(1f)
     }
 
     fun openQueueStage2() {
         if (expandProgress < 1f) expandNowPlaying()
+        if (lyricsProgress > 0f) closeLyrics(animated = false)
         animateQueueTo(2f)
     }
 
@@ -855,7 +1018,54 @@ class PlayerSheetController(
         animateQueueTo(0f)
     }
 
+    fun openLyrics() {
+        if (expandProgress < 1f) expandNowPlaying()
+        if (queueProgress > 0f) {
+            queueAnimator?.cancel()
+            queueProgress = 0f
+            isDraggingQueue = false
+        }
+        val wasClosed = lyricsProgress <= 0.01f
+        animateLyricsTo(1f)
+        if (wasClosed) {
+            onLyricsStateChanged?.invoke(true)
+        }
+    }
+
+    fun closeLyrics(animated: Boolean = true) {
+        if (isLyricsFullscreen) {
+            setLyricsFullscreen(false, applyImmediately = false)
+        }
+        if (!animated) {
+            lyricsAnimator?.cancel()
+            lyricsProgress = 0f
+            isDraggingLyrics = false
+            applyLayoutTransforms()
+            onLyricsStateChanged?.invoke(false)
+            return
+        }
+        animateLyricsTo(0f)
+    }
+
+    fun setLyricsFullscreen(enabled: Boolean, applyImmediately: Boolean = true) {
+        isLyricsFullscreen = enabled
+        npLyricsDragPill.visibility = if (enabled) View.GONE else View.VISIBLE
+        npLyricsKaraokeBar.visibility = if (enabled) View.VISIBLE else View.GONE
+        updateLyricsSheetBackground()
+        if (applyImmediately) {
+            applyLayoutTransforms()
+        }
+    }
+
     fun handleBackPressed(): Boolean {
+        if (isLyricsFullscreen) {
+            setLyricsFullscreen(false)
+            return true
+        }
+        if (lyricsProgress > 0.05f) {
+            closeLyrics(animated = true)
+            return true
+        }
         if (queueProgress > 0.05f) {
             closeQueue(animated = true)
             return true
@@ -939,6 +1149,48 @@ class PlayerSheetController(
         }
     }
 
+    private fun animateLyricsTo(target: Float) {
+        lyricsAnimator?.cancel()
+        val start = lyricsProgress
+        if (abs(target - start) < 0.005f) {
+            lyricsProgress = target
+            isDraggingLyrics = false
+            applyLayoutTransforms()
+            if (target <= 0.005f) {
+                onLyricsStateChanged?.invoke(false)
+            }
+            return
+        }
+        lyricsAnimator = ValueAnimator.ofFloat(start, target).apply {
+            duration = (280 * abs(target - start)).toLong().coerceIn(160L, 280L)
+            interpolator = DecelerateInterpolator(1.6f)
+            addUpdateListener { anim ->
+                lyricsProgress = anim.animatedValue as Float
+                applyLayoutTransforms()
+            }
+            addListener(object : AnimatorListenerAdapter() {
+                override fun onAnimationEnd(animation: Animator) {
+                    if (lyricsAnimator === animation) {
+                        lyricsAnimator = null
+                        lyricsProgress = target
+                        isDraggingLyrics = false
+                        applyLayoutTransforms()
+                        if (target <= 0.005f) {
+                            onLyricsStateChanged?.invoke(false)
+                        }
+                    }
+                }
+                override fun onAnimationCancel(animation: Animator) {
+                    if (lyricsAnimator === animation) {
+                        lyricsAnimator = null
+                        isDraggingLyrics = false
+                    }
+                }
+            })
+            start()
+        }
+    }
+
     private fun queueProgressToSheetTop(q: Float): Float {
         val h = rootH.toFloat().coerceAtLeast(1f)
         return if (q <= 1f) {
@@ -964,8 +1216,10 @@ class PlayerSheetController(
 
         val p = expandProgress.coerceIn(0f, 1f)
         val q = queueProgress.coerceIn(0f, 2f)
+        val l = lyricsProgress.coerceIn(0f, 1f)
         val animatingExpand = expandAnimator?.isRunning == true
         val animatingQueue = queueAnimator?.isRunning == true
+        val animatingLyrics = lyricsAnimator?.isRunning == true
 
         // 1. Resting collapsed state
         if (p <= 0.001f && !isDraggingExpand && !animatingExpand) {
@@ -974,6 +1228,8 @@ class PlayerSheetController(
             miniPlayerContainer.visibility = View.VISIBLE
             bottomNavBar.translationY = 0f
             npQueueSlider.visibility = View.GONE
+            npLyricsSlider.visibility = View.GONE
+            npCover.alpha = 1f
             return
         }
 
@@ -1001,7 +1257,7 @@ class PlayerSheetController(
             npMiniFadeRow.visibility = View.GONE
         }
 
-        // 4. Cover Art morph (Mini -> Stage 0 -> Stage 1 Full-Bleed -> Stage 2 Compact 44dp)
+        // 4. Cover Art morph (Mini -> Stage 0 -> Queue Stage 1/2 OR Lyrics Compact 44dp)
         val coverLeft: Float
         val coverTop: Float
         val coverSize: Float
@@ -1012,6 +1268,11 @@ class PlayerSheetController(
             coverTop = lerp(miniCoverTop, fullCoverTop, p)
             coverSize = lerp(miniCoverSize, fullCoverSize, p)
             coverRadius = lerp(6.dpToPx().toFloat(), 12.dpToPx().toFloat(), p)
+        } else if (l > 0.001f && q <= 0.001f) {
+            coverLeft = lerp(fullCoverLeft, stage2CoverLeft, l)
+            coverTop = lerp(fullCoverTop, stage2CoverTop, l)
+            coverSize = lerp(fullCoverSize, stage2CoverSize, l)
+            coverRadius = lerp(12.dpToPx().toFloat(), 6.dpToPx().toFloat(), l)
         } else if (q <= 1f) {
             coverLeft = lerp(fullCoverLeft, 0f, q)
             coverTop = lerp(fullCoverTop, 0f, q)
@@ -1032,6 +1293,7 @@ class PlayerSheetController(
         npCover.scaleY = scale
         npCover.translationX = coverLeft
         npCover.translationY = coverTop
+        npCover.alpha = if (isLyricsFullscreen && l > 0.92f) 0f else 1f
 
         currentOutlineRadiusPx = (coverRadius / scale).coerceAtLeast(0f)
         if (abs(currentOutlineRadiusPx - lastAppliedOutlineRadiusPx) > 0.35f) {
@@ -1042,47 +1304,62 @@ class PlayerSheetController(
         // 5. Main Player Controls Alpha & Stage 1 Translations
         val pControlsAlpha = ((p - 0.55f) / 0.45f).coerceIn(0f, 1f)
         val pSlideOffset = (1f - pControlsAlpha) * 20.dpToPx()
+        val lFadeOut = (1f - l * 2.4f).coerceIn(0f, 1f)
 
         val qTopAlpha = if (q <= 1f) 1f else (1f - (q - 1f) * 3.0f).coerceIn(0f, 1f)
-        npTopBar.alpha = pControlsAlpha * qTopAlpha
+        npTopBar.alpha = pControlsAlpha * qTopAlpha * lFadeOut
         npTopBar.visibility = if (npTopBar.alpha > 0.01f) View.VISIBLE else View.INVISIBLE
 
+        val metaDeltaQ1 = metaTargetTopQ1 - metaTopQ0
+        val transportDeltaQ1 = transportTargetTopQ1 - transportTopQ0
+        val lPullUp = -l * 36.dpToPx()
+
         val qMetaAlpha = if (q <= 1f) 1f else (1f - (q - 1f) * 2.6f).coerceIn(0f, 1f)
-        npMetaGroup.alpha = pControlsAlpha * qMetaAlpha
+        npMetaGroup.alpha = pControlsAlpha * qMetaAlpha * lFadeOut
         npMetaGroup.visibility = if (npMetaGroup.alpha > 0.01f) View.VISIBLE else View.INVISIBLE
-        npMetaGroup.translationY = pSlideOffset + if (q <= 1f) {
-            lerp(0f, metaTargetTopQ1 - metaTopQ0, q)
+        npMetaGroup.translationY = pSlideOffset + lPullUp + if (q <= 1f) {
+            lerp(0f, metaDeltaQ1, q)
         } else {
-            (metaTargetTopQ1 - metaTopQ0) - (q - 1f) * 44.dpToPx()
+            metaDeltaQ1 - (q - 1f) * 44.dpToPx()
         }
 
-        val qPillsAlpha = (1f - q / 0.42f).coerceIn(0f, 1f)
-        npPillsScroll.alpha = pControlsAlpha * qPillsAlpha
+        val qPillsAlpha = (1f - q / 0.78f).coerceIn(0f, 1f)
+        val pillsTargetQ1 = (metaDeltaQ1 + transportDeltaQ1) * 0.5f
+        val pillsTransY = pSlideOffset + lPullUp + if (q <= 1f) {
+            lerp(0f, pillsTargetQ1, q)
+        } else {
+            pillsTargetQ1 - (q - 1f) * 38.dpToPx()
+        }
+        npPillsScroll.alpha = pControlsAlpha * qPillsAlpha * lFadeOut
         npPillsScroll.visibility = if (npPillsScroll.alpha > 0.01f) View.VISIBLE else View.INVISIBLE
-        npVolumeBarContainer.alpha = pControlsAlpha * qPillsAlpha
-        if (q > 0.42f && npVolumeBarContainer.visibility == View.VISIBLE) {
+        npPillsScroll.translationY = pillsTransY
+        npVolumeBarContainer.alpha = pControlsAlpha * qPillsAlpha * lFadeOut
+        npVolumeBarContainer.translationY = pillsTransY
+        if ((q > 0.78f || l > 0.42f) && npVolumeBarContainer.visibility == View.VISIBLE) {
             npVolumeBarContainer.visibility = View.GONE
         }
 
         val qTransAlpha = if (q <= 1f) 1f else (1f - (q - 1f) * 2.6f).coerceIn(0f, 1f)
-        npTransportGroup.alpha = pControlsAlpha * qTransAlpha
+        npTransportGroup.alpha = pControlsAlpha * qTransAlpha * lFadeOut
         npTransportGroup.visibility = if (npTransportGroup.alpha > 0.01f) View.VISIBLE else View.INVISIBLE
-        npTransportGroup.translationY = pSlideOffset + if (q <= 1f) {
-            lerp(0f, transportTargetTopQ1 - transportTopQ0, q)
+        npTransportGroup.translationY = pSlideOffset + lPullUp + if (q <= 1f) {
+            lerp(0f, transportDeltaQ1, q)
         } else {
-            (transportTargetTopQ1 - transportTopQ0) - (q - 1f) * 32.dpToPx()
+            transportDeltaQ1 - (q - 1f) * 32.dpToPx()
         }
 
         val qPeekAlpha = (1f - q * 4.5f).coerceIn(0f, 1f)
-        npBottomQueuePeek.alpha = pControlsAlpha * qPeekAlpha
+        npBottomQueuePeek.alpha = pControlsAlpha * qPeekAlpha * lFadeOut
         npBottomQueuePeek.visibility = if (npBottomQueuePeek.alpha > 0.01f) View.VISIBLE else View.INVISIBLE
 
         // 6. Stage 1 Artwork Scrim
         val scrimAlpha = if (q <= 1f) q else (1f - (q - 1f) * 2.2f).coerceIn(0f, 1f)
-        npStage1ArtScrim.alpha = pControlsAlpha * scrimAlpha
+        npStage1ArtScrim.alpha = pControlsAlpha * scrimAlpha * lFadeOut
 
-        // 7. Stage 2 Compact Header
-        val compactAlpha = ((q - 1.58f) / 0.42f).coerceIn(0f, 1f)
+        // 7. Compact Header (for Queue Stage 2 OR Lyrics Sheet)
+        val queueCompactAlpha = ((q - 1.58f) / 0.42f).coerceIn(0f, 1f)
+        val lyricsCompactAlpha = if (isLyricsFullscreen) 0f else ((l - 0.52f) / 0.48f).coerceIn(0f, 1f)
+        val compactAlpha = max(queueCompactAlpha, lyricsCompactAlpha) * pControlsAlpha
         npQueueCompactHeader.alpha = compactAlpha
         npQueueCompactHeader.visibility = if (compactAlpha > 0.01f) View.VISIBLE else View.GONE
 
@@ -1100,6 +1377,17 @@ class PlayerSheetController(
                 lastRecyclerPadBottom = padBottom
                 npQueueRecycler.setPadding(0, 0, 0, padBottom)
             }
+        }
+
+        // 9. Lyrics Sheet Position
+        if (l <= 0.001f && !isDraggingLyrics && !animatingLyrics) {
+            npLyricsSlider.visibility = View.GONE
+        } else {
+            if (npLyricsSlider.visibility != View.VISIBLE) {
+                npLyricsSlider.visibility = View.VISIBLE
+            }
+            val targetTop = if (isLyricsFullscreen) 0f else stage2SheetTop
+            npLyricsSlider.translationY = lerp(rootH.toFloat(), targetTop, l)
         }
     }
 
@@ -1196,6 +1484,18 @@ class PlayerSheetController(
         }
     }
 
+    private fun updateLyricsSheetBackground() {
+        val r = if (isLyricsFullscreen) 0f else 20.dpToPx().toFloat()
+        npLyricsSlider.background = GradientDrawable(
+            GradientDrawable.Orientation.TOP_BOTTOM,
+            lyricsBgColors
+        ).apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadii = floatArrayOf(r, r, r, r, 0f, 0f, 0f, 0f)
+        }
+        npLyricsKaraokeBar.setBackgroundColor(ColorUtils.setAlphaComponent(lyricsBgColors[2], 0xE6))
+    }
+
     private fun applyColors(bgColor: Int, surfaceColor: Int) {
         currentBgColor = bgColor
         currentSurfaceColor = surfaceColor
@@ -1214,6 +1514,24 @@ class PlayerSheetController(
             setColor(surfaceColor)
             cornerRadii = floatArrayOf(r, r, r, r, 0f, 0f, 0f, 0f)
         }
+
+        val hsv = FloatArray(3)
+        Color.colorToHSV(surfaceColor, hsv)
+        if (hsv[1] < 0.06f) {
+            lyricsBgColors = intArrayOf(
+                Color.HSVToColor(floatArrayOf(0f, 0f, 0.23f)),
+                Color.HSVToColor(floatArrayOf(0f, 0f, 0.30f)),
+                Color.HSVToColor(floatArrayOf(0f, 0f, 0.14f))
+            )
+        } else {
+            val lyricsSat = (hsv[1] * 1.15f).coerceIn(0.18f, 0.56f)
+            lyricsBgColors = intArrayOf(
+                Color.HSVToColor(floatArrayOf(hsv[0], (lyricsSat * 0.92f).coerceAtMost(0.55f), 0.22f)),
+                Color.HSVToColor(floatArrayOf(hsv[0], lyricsSat, 0.29f)),
+                Color.HSVToColor(floatArrayOf(hsv[0], (lyricsSat * 0.85f).coerceAtMost(0.50f), 0.13f))
+            )
+        }
+        updateLyricsSheetBackground()
 
         val midScrim = ColorUtils.setAlphaComponent(bgColor, 0x99)
         npStage1ArtScrim.background = GradientDrawable(

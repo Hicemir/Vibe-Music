@@ -8,6 +8,7 @@
   import PlayerBar from './lib/PlayerBar.svelte'
   import QueuePanel from './lib/QueuePanel.svelte'
   import LyricsPanel from './lib/LyricsPanel.svelte'
+  import KaraokeLyrics from './lib/KaraokeLyrics.svelte'
   import MiniPlayer from './lib/MiniPlayer.svelte'
   import MenuLayer from './lib/MenuLayer.svelte'
   import ModalLayer from './lib/ModalLayer.svelte'
@@ -81,6 +82,11 @@
   }
 
   function onKey(e: KeyboardEvent) {
+    if (e.key === 'Escape' && core.lyricsFullscreen && !core.modal && !core.menu) {
+      e.preventDefault()
+      core.lyricsFullscreen = false
+      return
+    }
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'f') {
       e.preventDefault()
       topbar?.focusSearch()
@@ -142,6 +148,13 @@
       case 'Q':
         core.panel = core.panel === 'queue' ? 'none' : 'queue'
         break
+      case 'k':
+      case 'K':
+        if (core.current || core.lyricsFullscreen) {
+          e.preventDefault()
+          core.lyricsFullscreen = !core.lyricsFullscreen
+        }
+        break
     }
   }
 </script>
@@ -188,7 +201,7 @@
 {#if core.mini}
   <MiniPlayer />
 {:else}
-  <div class="shell" class:with-panel={core.panel !== 'none'}>
+  <div class="shell" class:with-panel={core.panel !== 'none'} inert={core.lyricsFullscreen}>
     <Sidebar />
     <div class="main">
       <TopBar bind:this={topbar} />
@@ -223,6 +236,9 @@
     {/if}
     <PlayerBar />
   </div>
+  {#if core.lyricsFullscreen}
+    <KaraokeLyrics />
+  {/if}
 {/if}
 
 <MenuLayer />

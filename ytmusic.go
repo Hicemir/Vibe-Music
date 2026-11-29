@@ -1254,6 +1254,12 @@ func (a *App) fetchCollectionTracks(col YtMusicCollection) []YtMusicTrackItem {
 	return a.fetchTracksViaYtdlp(col)
 }
 
+var mvTitleRe = regexp.MustCompile(`(?i)(?:\(\s*official\s+(?:music\s+)?video\s*\)|\[\s*official\s+(?:music\s+)?video\s*\]|\[\s*m/?v\s*\]|\(\s*m/?v\s*\)|\bofficial\s+music\s+video\b|\bofficial\s+mv\b|\bmusic\s+video\b|\blyric\s+video\b|\(\s*pv\s*\)|\[\s*pv\s*\])`)
+
+func isMusicVideoTitle(title string) bool {
+	return mvTitleRe.MatchString(title)
+}
+
 func itemMatchesTrack(item YtMusicTrackItem, t Track, knownNames map[string]bool) bool {
 	if item.YtID != "" && trackVideoID(t) == item.YtID {
 		return true
@@ -1269,9 +1275,11 @@ func itemMatchesTrack(item YtMusicTrackItem, t Track, knownNames map[string]bool
 		itemKeySet[k] = true
 	}
 	titleKeyMatch := false
+	matchedTitleKey := ""
 	for _, k := range tKeys {
 		if itemKeySet[k] {
 			titleKeyMatch = true
+			matchedTitleKey = k
 			break
 		}
 	}
@@ -1284,8 +1292,14 @@ func itemMatchesTrack(item YtMusicTrackItem, t Track, knownNames map[string]bool
 		return false
 	}
 
-	itemArtists := buildRawArtistSet(item.Artist)
-	tArtists := buildRawArtistSet(t.Artist)
+	itemArtists := buildRawArtistSet(stripArtistChannelNoise(item.Artist))
+	if len(itemArtists) == 0 {
+		itemArtists = buildRawArtistSet(item.Artist)
+	}
+	tArtists := buildRawArtistSet(stripArtistChannelNoise(t.Artist))
+	if len(tArtists) == 0 {
+		tArtists = buildRawArtistSet(t.Artist)
+	}
 
 	// 1. Artist overlap
 	artistOverlap := false
@@ -1296,9 +1310,9 @@ func itemMatchesTrack(item YtMusicTrackItem, t Track, knownNames map[string]bool
 		}
 	}
 	if !artistOverlap && len(itemArtists) > 0 && len(tArtists) > 0 {
-		tArtistNorm := " " + normSongText(t.Artist) + " "
+		tArtistNorm := " " + normSongText(stripArtistChannelNoise(t.Artist)) + " "
 		tTitleNorm := " " + normSongText(t.Title) + " "
-		iArtistNorm := " " + normSongText(item.Artist) + " "
+		iArtistNorm := " " + normSongText(stripArtistChannelNoise(item.Artist)) + " "
 		iTitleNorm := " " + normSongText(item.Title) + " "
 		for ia := range itemArtists {
 			if utf8.RuneCountInString(ia) >= 2 && (strings.Contains(tArtistNorm, " "+ia+" ") || strings.Contains(tTitleNorm, " "+ia+" ")) {
@@ -1316,17 +1330,24 @@ func itemMatchesTrack(item YtMusicTrackItem, t Track, knownNames map[string]bool
 		}
 	}
 	if artistOverlap {
+		if item.DurationSec > 0 && t.Duration > 0 && math.Abs(item.DurationSec-t.Duration) > 45 {
+			return false
+		}
 		return true
 	}
 
-	// 2. Duration proximity (within 15 seconds)
-	if item.DurationSec > 0 && t.Duration > 0 && math.Abs(item.DurationSec-t.Duration) <= 15 {
+	// 2. Duration proximity (35s for exact canonical non-generic titles to absorb MV intros/outros; 15s otherwise)
+	durWindow := 15.0
+	if titleKeyMatch && (utf8.RuneCountInString(matchedTitleKey) >= 4 || len(strings.Fields(matchedTitleKey)) >= 2) {
+		durWindow = 35.0
+	}
+	if item.DurationSec > 0 && t.Duration > 0 && math.Abs(item.DurationSec-t.Duration) <= durWindow {
 		return true
 	}
 
 	// 3. Missing/generic artist metadata + matching canonical title + compatible duration
 	if (len(tArtists) == 0 || len(itemArtists) == 0) && titleKeyMatch {
-		if item.DurationSec == 0 || t.Duration == 0 || math.Abs(item.DurationSec-t.Duration) <= 15 {
+		if item.DurationSec == 0 || t.Duration == 0 || math.Abs(item.DurationSec-t.Duration) <= durWindow {
 			return true
 		}
 	}
@@ -1404,6 +1425,10 @@ func (a *App) ImportYtMusicCollections(collections []YtMusicCollection) string {
 		for _, col := range collections {
 			a.setYtmState(true, fmt.Sprintf("Reading YT Music: %s…", col.Title))
 			trackItems := a.fetchCollectionTracks(col)
+			// Prefer studio music versions before Official Music Video uploads when deduplicating
+			sort.SliceStable(trackItems, func(i, j int) bool {
+				return !isMusicVideoTitle(trackItems[i].Title) && isMusicVideoTitle(trackItems[j].Title)
+			})
 
 			allTracks := a.reloadTracks()
 			knownNames := collectKnownLibraryNames(allTracks)

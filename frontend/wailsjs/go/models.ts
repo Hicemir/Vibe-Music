@@ -313,6 +313,7 @@ export namespace main {
 	export class LyricLine {
 	    time: number;
 	    text: string;
+	    rom?: string;
 	
 	    static createFrom(source: any = {}) {
 	        return new LyricLine(source);
@@ -322,11 +323,14 @@ export namespace main {
 	        if ('string' === typeof source) source = JSON.parse(source);
 	        this.time = source["time"];
 	        this.text = source["text"];
+	        this.rom = source["rom"];
 	    }
 	}
 	export class Lyrics {
 	    synced: boolean;
 	    lines: LyricLine[];
+	    hasNonLatin: boolean;
+	    script?: string;
 	
 	    static createFrom(source: any = {}) {
 	        return new Lyrics(source);
@@ -336,6 +340,8 @@ export namespace main {
 	        if ('string' === typeof source) source = JSON.parse(source);
 	        this.synced = source["synced"];
 	        this.lines = this.convertValues(source["lines"], LyricLine);
+	        this.hasNonLatin = source["hasNonLatin"];
+	        this.script = source["script"];
 	    }
 	
 		convertValues(a: any, classs: any, asMap: boolean = false): any {
@@ -355,6 +361,40 @@ export namespace main {
 		    }
 		    return a;
 		}
+	}
+	export class LyricsStatus {
+	    running: boolean;
+	    done: number;
+	    total: number;
+	    found: number;
+	    syncedFound: number;
+	    plainFound: number;
+	    notFound: number;
+	    withLyrics: number;
+	    missedCount: number;
+	    libraryTotal: number;
+	    message: string;
+	    error: string;
+	
+	    static createFrom(source: any = {}) {
+	        return new LyricsStatus(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.running = source["running"];
+	        this.done = source["done"];
+	        this.total = source["total"];
+	        this.found = source["found"];
+	        this.syncedFound = source["syncedFound"];
+	        this.plainFound = source["plainFound"];
+	        this.notFound = source["notFound"];
+	        this.withLyrics = source["withLyrics"];
+	        this.missedCount = source["missedCount"];
+	        this.libraryTotal = source["libraryTotal"];
+	        this.message = source["message"];
+	        this.error = source["error"];
+	    }
 	}
 	export class MoveStatus {
 	    running: boolean;
@@ -469,6 +509,8 @@ export namespace main {
 	    quickPicksRows: string;
 	    cookieBrowser: string;
 	    browserBackground: boolean;
+	    autoFetchLyrics: boolean;
+	    romanizeLyrics: boolean;
 	    ai: AISettings;
 	
 	    static createFrom(source: any = {}) {
@@ -497,6 +539,8 @@ export namespace main {
 	        this.quickPicksRows = source["quickPicksRows"];
 	        this.cookieBrowser = source["cookieBrowser"];
 	        this.browserBackground = source["browserBackground"];
+	        this.autoFetchLyrics = source["autoFetchLyrics"];
+	        this.romanizeLyrics = source["romanizeLyrics"];
 	        this.ai = this.convertValues(source["ai"], AISettings);
 	    }
 	
@@ -756,6 +800,24 @@ export namespace main {
 	        this.lastPlayed = source["lastPlayed"];
 	        this.genres = source["genres"];
 	        this.genreSource = source["genreSource"];
+	    }
+	}
+	export class TrackLyricsResult {
+	    found: boolean;
+	    synced: boolean;
+	    source: string;
+	    message: string;
+	
+	    static createFrom(source: any = {}) {
+	        return new TrackLyricsResult(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.found = source["found"];
+	        this.synced = source["synced"];
+	        this.source = source["source"];
+	        this.message = source["message"];
 	    }
 	}
 	export class TrustedSyncPeer {

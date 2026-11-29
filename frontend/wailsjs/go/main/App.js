@@ -30,6 +30,10 @@ export function CancelLocalAIDownload() {
   return window['go']['main']['App']['CancelLocalAIDownload']();
 }
 
+export function CancelLyricsFetch() {
+  return window['go']['main']['App']['CancelLyricsFetch']();
+}
+
 export function CancelSync() {
   return window['go']['main']['App']['CancelSync']();
 }
@@ -90,6 +94,10 @@ export function ExportPlaylist(arg1, arg2) {
   return window['go']['main']['App']['ExportPlaylist'](arg1, arg2);
 }
 
+export function FetchTrackLyrics(arg1, arg2) {
+  return window['go']['main']['App']['FetchTrackLyrics'](arg1, arg2);
+}
+
 export function FetchYtMusicLibrary() {
   return window['go']['main']['App']['FetchYtMusicLibrary']();
 }
@@ -132,6 +140,14 @@ export function GetLocalAIStatus() {
 
 export function GetLyrics(arg1) {
   return window['go']['main']['App']['GetLyrics'](arg1);
+}
+
+export function GetLyricsRomanized(arg1) {
+  return window['go']['main']['App']['GetLyricsRomanized'](arg1);
+}
+
+export function GetLyricsStatus() {
+  return window['go']['main']['App']['GetLyricsStatus']();
 }
 
 export function GetMoveStatus() {
@@ -376,6 +392,10 @@ export function StartDownload(arg1, arg2) {
 
 export function StartDownloadToPlaylist(arg1, arg2) {
   return window['go']['main']['App']['StartDownloadToPlaylist'](arg1, arg2);
+}
+
+export function StartLyricsFetch(arg1) {
+  return window['go']['main']['App']['StartLyricsFetch'](arg1);
 }
 
 export function StartPeerSync(arg1, arg2) {

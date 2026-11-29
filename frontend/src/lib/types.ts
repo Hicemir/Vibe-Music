@@ -149,6 +149,8 @@ export interface Settings {
   quickPicksRows: string
   cookieBrowser: string
   browserBackground: boolean
+  autoFetchLyrics: boolean
+  romanizeLyrics: boolean
   ai: AISettings
 }
 
@@ -209,9 +211,39 @@ export interface YtMusicLibraryResponse {
   error: string
 }
 
+export interface LyricLine {
+  time: number
+  text: string
+  rom?: string
+}
+
 export interface Lyrics {
   synced: boolean
-  lines: { time: number; text: string }[] | null
+  lines: LyricLine[] | null
+  hasNonLatin?: boolean
+  script?: string
+}
+
+export interface LyricsStatus {
+  running: boolean
+  done: number
+  total: number
+  found: number
+  syncedFound: number
+  plainFound: number
+  notFound: number
+  withLyrics: number
+  missedCount: number
+  libraryTotal: number
+  message: string
+  error: string
+}
+
+export interface TrackLyricsResult {
+  found: boolean
+  synced: boolean
+  source: string
+  message: string
 }
 
 export interface SyncPeer {

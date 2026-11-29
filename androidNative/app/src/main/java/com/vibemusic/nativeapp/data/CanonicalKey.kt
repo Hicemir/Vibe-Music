@@ -21,7 +21,7 @@ object CanonicalKey {
         "\\s*(?:,|、|;|/|&|\\s+x\\s+|×|\\bfeat\\.?|\\bft\\.?|\\bfeaturing\\b|\\bwith\\b)\\s*",
         Pattern.CASE_INSENSITIVE
     )
-    private val TOPIC_RE = Pattern.compile("(?i)\\s*-\\s*topic\\s*$")
+    internal val TOPIC_RE = Pattern.compile("(?i)\\s*-\\s*topic\\s*$")
     private val BRACKET_YT_ID_SUFFIX_RE = Regex("\\s*\\[[A-Za-z0-9_-]{11}\\]\\s*$")
     private val BRACKET_REGEXES = listOf(
         Regex("\\[[^\\[\\]]*\\]"),
@@ -35,8 +35,10 @@ object CanonicalKey {
     private val PROMO_PHRASE_RE = Regex(
         "(?i)\\b(?:official\\s+music\\s+video|official\\s+lyric\\s+video|official\\s+visualizer|official\\s+video|official\\s+audio|official\\s+lyrics?|official\\s+mv|music\\s+video|lyric\\s+video|chronicle\\s+movie|the\\s+first\\s+take|first\\s+take|valkyrie\\s+theme|theme\\s+song|animation\\s+short|animated\\s+short|character\\s+demo|character\\s+teaser|phoenix\\s+ep|special\\s+ep|original\\s+soundtrack|soundtrack|full\\s+ver(?:sion)?\\.?|short\\s+ver(?:sion)?\\.?|live\\s+ver(?:sion)?\\.?|game\\s+ver(?:sion)?\\.?|tv\\s+size|off\\s+vocal|explicit|clean|remaster(?:ed)?|bonus\\s+track|album\\s+version|single\\s+version|ost|mv|pv|audio|hd|4k)\\b"
     )
-    private val QUOTED_JA_RE = Regex("[「『]([^「」『』]+)[」』]")
-    private val QUOTED_ASCII_RE = Regex("[\"“]([^\"“”]+)[\"”]")
+    internal val QUOTED_JA_RE = Regex("[「『]([^「」『』]+)[」』]")
+    internal val QUOTED_ASCII_RE = Regex("[\"“]([^\"“”]+)[\"”]")
+    private val CHANNEL_NOISE_RE = Regex("(?i)\\b(?:vevo|official\\s*(?:channel|music|artist)?|channel|records|music)\\b")
+    private val MV_TITLE_RE = Regex("(?i)(?:\\(\\s*official\\s+(?:music\\s+)?video\\s*\\)|\\[\\s*official\\s+(?:music\\s+)?video\\s*\\]|\\[\\s*m/?v\\s*\\]|\\(\\s*m/?v\\s*\\)|\\bofficial\\s+music\\s+video\\b|\\bofficial\\s+mv\\b|\\bmusic\\s+video\\b|\\blyric\\s+video\\b|\\(\\s*pv\\s*\\)|\\[\\s*pv\\s*\\])")
     private val MULTI_SPACE_RE = Regex("\\s+")
     private val COMBINING_MARKS_RE = Regex("\\p{InCombiningDiacriticalMarks}+")
     private val NON_ALNUM_SEP_RE = Regex("[^\\p{L}\\p{N}]+")
@@ -234,7 +236,7 @@ object CanonicalKey {
         return cur.trim()
     }
 
-    private fun stripTitleNoise(rawTitle: String): String {
+    internal fun stripTitleNoise(rawTitle: String): String {
         val orig = Normalizer.normalize(rawTitle.trim(), Normalizer.Form.NFKC)
         var cur = stripBrackets(BRACKET_YT_ID_SUFFIX_RE.replace(orig, ""))
         val withoutTrackNum = LEADING_TRACK_NUM_RE.replace(cur, "").trim()
@@ -276,7 +278,7 @@ object CanonicalKey {
         return work.split(delim).map { it.trim() }.filter { it.isNotEmpty() }
     }
 
-    private fun buildRawArtistSet(rawArtist: String): Set<String> {
+    internal fun buildRawArtistSet(rawArtist: String): Set<String> {
         val out = HashSet<String>()
         val full = normSongText(TOPIC_RE.matcher(rawArtist).replaceAll(""))
         if (full.isNotEmpty() && full != "unknown artist") out.add(full)
@@ -506,6 +508,109 @@ object CanonicalKey {
     }
 
     fun stripTitleDecorations(rawTitle: String): String = stripTitleNoise(rawTitle)
+
+    fun isMusicVideoTitle(title: String): Boolean = MV_TITLE_RE.containsMatchIn(title)
+
+    fun stripArtistChannelNoise(raw: String): String {
+        val noTopic = TOPIC_RE.matcher(raw.trim()).replaceAll("")
+        val cleaned = CHANNEL_NOISE_RE.replace(noTopic, " ")
+        return MULTI_SPACE_RE.replace(cleaned, " ").trim()
+    }
+
+    fun songsMatch(
+        ytIdA: String,
+        titleA: String,
+        artistA: String,
+        durA: Double,
+        ytIdB: String,
+        titleB: String,
+        artistB: String,
+        durB: Double,
+        knownNames: Set<String> = emptySet()
+    ): Boolean {
+        if (ytIdA.isNotBlank() && ytIdB.isNotBlank() && ytIdA == ytIdB) return true
+        if (titleA.isBlank() || titleB.isBlank()) return false
+
+        val keysA = songTitleKeys(titleA, artistA, knownNames)
+        val keysB = songTitleKeys(titleB, artistB, knownNames).toHashSet()
+        var titleKeyMatch = false
+        var matchedKey = ""
+        for (k in keysA) {
+            if (keysB.contains(k)) {
+                titleKeyMatch = true
+                matchedKey = k
+                break
+            }
+        }
+        val toksA = songCoreTokens(titleA, artistA, knownNames)
+        val toksB = songCoreTokens(titleB, artistB, knownNames)
+        val tokenMatch = areSameSongTokens(toksA, toksB)
+
+        if (!titleKeyMatch && !tokenMatch) return false
+
+        val cleanArtA = stripArtistChannelNoise(artistA).ifEmpty { artistA }
+        val cleanArtB = stripArtistChannelNoise(artistB).ifEmpty { artistB }
+        val setA = buildRawArtistSet(cleanArtA)
+        val setB = buildRawArtistSet(cleanArtB)
+
+        var artistOverlap = setA.any { setB.contains(it) }
+        if (!artistOverlap && setA.isNotEmpty() && setB.isNotEmpty()) {
+            val normArtB = " " + normSongText(cleanArtB) + " "
+            val normTitB = " " + normSongText(titleB) + " "
+            val normArtA = " " + normSongText(cleanArtA) + " "
+            val normTitA = " " + normSongText(titleA) + " "
+            artistOverlap = setA.any { it.length >= 2 && (normArtB.contains(" $it ") || normTitB.contains(" $it ")) } ||
+                setB.any { it.length >= 2 && (normArtA.contains(" $it ") || normTitA.contains(" $it ")) }
+        }
+        if (artistOverlap) {
+            if (durA > 0.0 && durB > 0.0 && kotlin.math.abs(durA - durB) > 45.0) {
+                return false
+            }
+            return true
+        }
+
+        val durWindow = if (titleKeyMatch && (matchedKey.length >= 4 || matchedKey.split(' ').filter { it.isNotEmpty() }.size >= 2)) {
+            35.0
+        } else {
+            15.0
+        }
+        if (durA > 0.0 && durB > 0.0 && kotlin.math.abs(durA - durB) <= durWindow) {
+            return true
+        }
+        if ((setA.isEmpty() || setB.isEmpty()) && titleKeyMatch) {
+            if (durA == 0.0 || durB == 0.0 || kotlin.math.abs(durA - durB) <= durWindow) {
+                return true
+            }
+        }
+        return false
+    }
+
+    fun findExistingTrackForSong(
+        ytId: String,
+        title: String,
+        artist: String,
+        durationSec: Double,
+        tracks: List<Track>,
+        knownNames: Set<String>
+    ): Track? {
+        if (ytId.isNotBlank()) {
+            tracks.firstOrNull { trackVideoId(it) == ytId }?.let { return it }
+        }
+        if (title.isBlank()) return null
+        return tracks.firstOrNull { t ->
+            songsMatch(
+                ytIdA = ytId,
+                titleA = title,
+                artistA = artist,
+                durA = durationSec,
+                ytIdB = trackVideoId(t),
+                titleB = t.title.ifBlank { t.displayTitle },
+                artistB = t.artist,
+                durB = t.duration,
+                knownNames = knownNames
+            )
+        }
+    }
 
     fun trackVideoId(track: Track): String {
         val y = track.ytId?.trim().orEmpty()

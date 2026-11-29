@@ -135,6 +135,8 @@ type Settings struct {
 	QuickPicksRows    string     `json:"quickPicksRows"` // "1" | "2" | "3" | "auto"
 	CookieBrowser     string     `json:"cookieBrowser"`  // "" | "firefox" | "brave" | "chrome" | "chromium" | "edge" | "vivaldi"
 	BrowserBackground bool       `json:"browserBackground"`
+	AutoFetchLyrics   bool       `json:"autoFetchLyrics"`
+	RomanizeLyrics    bool       `json:"romanizeLyrics"`
 	AI                AISettings `json:"ai"`
 }
 
@@ -159,6 +161,7 @@ func defaultSettings() Settings {
 		HomeHidden:      []string{"discover"},
 		QuickPicksRows:  "1",
 		CookieBrowser:   "",
+		AutoFetchLyrics: true,
 		AI: AISettings{
 			Provider:     "openai",
 			LocalModelID: "qwen2.5-3b",
@@ -204,6 +207,9 @@ func (s *Store) migrate() error {
 		if err := s.ensureSyncSchema(); err != nil {
 			return err
 		}
+		if err := s.ensureLyricsSchema(); err != nil {
+			return err
+		}
 		return s.ensureIndexes()
 	}
 	if err := s.createSchema(s.db); err != nil {
@@ -213,6 +219,9 @@ func (s *Store) migrate() error {
 		return err
 	}
 	if err := s.ensureSyncSchema(); err != nil {
+		return err
+	}
+	if err := s.ensureLyricsSchema(); err != nil {
 		return err
 	}
 	return s.ensureIndexes()
@@ -264,6 +273,12 @@ CREATE TABLE IF NOT EXISTS sync_snapshots(
   snapshot_json TEXT NOT NULL,
   synced_at INTEGER NOT NULL DEFAULT 0
 );
+CREATE TABLE IF NOT EXISTS lyrics_romaji_cache(
+  cache_key TEXT PRIMARY KEY,
+  lang TEXT NOT NULL,
+  lines_json TEXT NOT NULL,
+  updated_at INTEGER NOT NULL DEFAULT 0
+);
 `)
 	return err
 }
@@ -292,6 +307,16 @@ func (s *Store) ensureGenreColumns() error {
   cache_key TEXT PRIMARY KEY,
   hints TEXT NOT NULL DEFAULT '',
   fetched_at INTEGER NOT NULL DEFAULT 0
+)`)
+	return err
+}
+
+func (s *Store) ensureLyricsSchema() error {
+	_, err := s.db.Exec(`CREATE TABLE IF NOT EXISTS lyrics_romaji_cache(
+  cache_key TEXT PRIMARY KEY,
+  lang TEXT NOT NULL,
+  lines_json TEXT NOT NULL,
+  updated_at INTEGER NOT NULL DEFAULT 0
 )`)
 	return err
 }
@@ -374,6 +399,12 @@ CREATE TABLE IF NOT EXISTS sync_snapshots(
   peer_device_id TEXT PRIMARY KEY,
   snapshot_json TEXT NOT NULL,
   synced_at INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS lyrics_romaji_cache(
+  cache_key TEXT PRIMARY KEY,
+  lang TEXT NOT NULL,
+  lines_json TEXT NOT NULL,
+  updated_at INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_tracks_added ON tracks(added_at DESC, id DESC);
 CREATE INDEX IF NOT EXISTS idx_play_history_played_at ON play_history(played_at);
@@ -828,6 +859,61 @@ func (s *Store) SaveSettings(set Settings) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	_, err := s.db.Exec(`INSERT INTO settings(key,value) VALUES('settings',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value`, string(b))
+	return err
+}
+
+type LyricsMissEntry struct {
+	Status    string `json:"status"` // "not_found" | "instrumental"
+	CheckedAt int64  `json:"checkedAt"`
+}
+
+func (s *Store) LoadLyricsMissCache() map[string]LyricsMissEntry {
+	out := map[string]LyricsMissEntry{}
+	var raw string
+	if err := s.db.QueryRow(`SELECT value FROM settings WHERE key='lyrics_miss_cache_v2'`).Scan(&raw); err == nil && raw != "" {
+		_ = json.Unmarshal([]byte(raw), &out)
+	}
+	return out
+}
+
+func (s *Store) SaveLyricsMissCache(m map[string]LyricsMissEntry) error {
+	if m == nil {
+		m = map[string]LyricsMissEntry{}
+	}
+	b, err := json.Marshal(m)
+	if err != nil {
+		return err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_, err = s.db.Exec(`INSERT INTO settings(key,value) VALUES('lyrics_miss_cache_v2',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value`, string(b))
+	return err
+}
+
+func (s *Store) GetRomajiCache(cacheKey string) ([]string, bool) {
+	var raw string
+	if err := s.db.QueryRow(`SELECT lines_json FROM lyrics_romaji_cache WHERE cache_key=?`, cacheKey).Scan(&raw); err != nil || raw == "" {
+		return nil, false
+	}
+	var lines []string
+	if err := json.Unmarshal([]byte(raw), &lines); err != nil {
+		return nil, false
+	}
+	return lines, true
+}
+
+func (s *Store) PutRomajiCache(cacheKey, lang string, lines []string) error {
+	b, err := json.Marshal(lines)
+	if err != nil {
+		return err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_, err = s.db.Exec(
+		`INSERT INTO lyrics_romaji_cache(cache_key, lang, lines_json, updated_at) VALUES(?,?,?,?)
+		 ON CONFLICT(cache_key) DO UPDATE SET lang=excluded.lang, lines_json=excluded.lines_json, updated_at=excluded.updated_at`,
+		cacheKey, lang, string(b), time.Now().Unix(),
+	)
 	return err
 }
 
